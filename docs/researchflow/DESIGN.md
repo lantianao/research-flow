@@ -99,6 +99,9 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 | ADR-007 | 以 MVP-0 纵向切片作为 Phase 1 首个交付 | 已确认 |
 | ADR-008 | 文档拆分为 README / CLAUDE.md / docs/researchflow/ | 已确认 |
 | ADR-009 | 开发环境：Windows 原生 Python + Docker Desktop | 已确认 |
+| ADR-010 | ResearchFlow 入口挂载上游 FastAPI app，不修改上游 app | 已确认 |
+| ADR-011 | Docker Desktop 数据盘位于 `E:\docker`，不使用 C 盘 | 已确认 |
+| ADR-012 | MVP-0 技术细节与实现简化 | 已确认 |
 
 ### ADR-001：Fork 路线
 
@@ -165,12 +168,59 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 ### ADR-009：开发环境
 
 - **决策**：仓库位于 Windows 目录 `E:\code\ResearchFlow`，Python 3.11（与上游 `.python-version` 一致）安装在 Windows 原生环境；MySQL、Redis、Qdrant 通过 Docker Desktop 运行。
-- **理由**：与当前 IDE 和 AI Coding 会话保持一致，避免跨文件系统 IO 开销。
+- **Python 环境**：独立 conda 环境 `D:\Anoconda\envs\researchflow`（Python 3.11.16），不与其他项目共用。
+- **理由**：与当前 IDE 和 AI Coding 会话保持一致，避免跨文件系统 IO 开销；独立环境避免与其他项目（如依赖 numpy 1.x 的 YOLO 环境）互相破坏。
 - **约束**：
+  - **任何安装、缓存、数据文件不得写入 C 盘**：conda 包缓存 `D:\Anoconda\pkgs`（安装时设置 `CONDA_PKGS_DIRS`）、pip 缓存 `D:\pip\cache`、临时目录 `D:\softlink\Temp\UserTemp`、Docker 数据见 ADR-011；
+  - 安装依赖需要管理员权限（`D:\Anoconda` 对普通用户只读）；
   - 仓库级 `core.autocrlf=false`（系统级 Git 配置为 `true`），保证工作区与上游一致使用 LF；
   - 脚本、路径处理必须跨平台（使用 `pathlib`，不硬编码 `/` 或 `\`）；
   - 依赖若在 Windows 上无可用 wheel（例如部分 MySQL 异步驱动、解析库），在引入前验证，必要时选择替代库并在此记录；
   - 生产与 CI 以 Linux 容器为准，Windows 专有问题不得通过修改业务逻辑绕过。
+
+### ADR-010：挂载上游 FastAPI app
+
+- **决策**：新建 `researchflow/api/app.py` 作为服务入口。先注册 ResearchFlow 的 `/api/v1/*` 与 `/health/*` 路由，再将上游 `backend.server.app:app` 挂载在 `/`；ResearchFlow lifespan 内显式进入上游 app 的 lifespan。启动命令为 `uvicorn researchflow.api.app:app`。
+- **理由**：上游 app 没有 `include_router` 扩展点。挂载方式无需修改上游 app 文件，上游前端、`/ws`、`/api/reports` 等接口保持可用。
+- **约束**：
+  - ResearchFlow 路由必须在挂载前注册，且路径不得与上游路由冲突（上游当前使用 `/`、`/api/reports*`、`/api/chat`、`/api/multi_agents`、`/report/*`、`/files/*`、`/upload/`、`/ws`、`/outputs`、`/site`、`/static`）；
+  - 需有测试验证挂载后上游 HTTP 与 WebSocket 路由仍可访问；
+  - 上游接口本身无认证，API Key 仅保护 `/api/v1/*`；服务监听地址的默认策略在 MVP-0 技术细节中确认。
+
+### ADR-011：Docker 数据位置
+
+- **决策**：Docker Desktop 的磁盘镜像（Disk image location）设为 `E:\docker`。所有镜像、容器与命名卷均存于该位置。
+- **理由**：遵守不使用 C 盘的约束；使用 Docker 命名卷而非 Windows 目录绑定挂载，避免 MySQL 在绑定挂载下的性能与权限问题。
+- **操作**：Docker Desktop → Settings → Resources → Advanced → Disk image location 改为 `E:\docker` 并 Apply（由开发者在 GUI 中完成）。迁移前默认位置为 `C:\Users\<user>\AppData\Local\Docker\wsl`。
+- **约束**：`docker-compose.researchflow.yml` 只使用命名卷；启动基础设施前确认 Docker 数据盘已位于 `E:\docker`。
+
+### ADR-012：MVP-0 技术细节与实现简化
+
+**技术选择（2026-09-16 确认）**
+
+| 项 | 选择 |
+|---|---|
+| 监听地址 | 默认 `RF_HOST=127.0.0.1`（上游路由无认证） |
+| 凭据 | `RF_API_KEY`、`MYSQL_PASSWORD` 等只在 `.env`；未设置 `RF_API_KEY` 时拒绝启动 |
+| 支持的任务 | `report_type=research_report`、`report_source=web`，其余返回 422 |
+| 默认参数 | 并发 2、单任务 600 s、幂等保留 24 h、事件保留 24 h / 最多 10000 条、心跳 15 s |
+| MySQL 驱动 | `aiomysql` |
+| 压缩 | 标准库 `zlib`（`compression` 列记录算法） |
+| SSE | `StreamingResponse` 自行实现 |
+| ID | `tsk_` / `run_` / `rpt_` / `req_` + uuid4 hex |
+| 事件 | 新增 `research.progress`（上游日志，消息截断至 500 字符） |
+| 基础设施 | `mysql:8.4`、`redis:7.4`，端口仅绑定 127.0.0.1，命名卷 |
+| 依赖 | `requirements-researchflow.txt`；`.env.example` 追加 ResearchFlow 分节 |
+| tiktoken | `CUSTOM_TIKTOKEN_CACHE_DIR=D:\cache\tiktoken`（litellm 会在 import 时覆盖 `TIKTOKEN_CACHE_DIR`，只有该变量有效） |
+| 测试 | 单元：SQLite + fakeredis + Fake Adapter；集成：`RF_INTEGRATION=1` + Docker MySQL/Redis |
+
+**相对本文其他章节的实现简化（MVP-0 范围内有效，后续阶段再补齐）**
+
+- 取消（§15.3）：仅进程内 `asyncio.Task.cancel()` + MySQL 状态更新，未设置 Redis 取消键（迁移 arq 时补）。
+- 幂等（§16.2）：并发重复请求依赖 `(user_id, idempotency_key)` 唯一索引，冲突后回读首个请求，不返回 409。过期 Key 在复用时释放。
+- 事件流（§16.4）：SSE 以 0.5 s 间隔非阻塞 `XREAD` 轮询；保留通过 `XADD MAXLEN ~` + 每次写入刷新 Key 过期时间实现（滑动 24 h），未使用 `MINID`；MySQL 状态检查在每个心跳周期进行，Redis 不可用时退化为快照 + 由 MySQL 合成终态事件。
+- 数据模型（§14.1）：MVP-0 只建 `tasks`、`agent_runs`、`reports`、`report_contents`；任务状态只存于 `agent_runs.status`（一个任务一次运行）。`run_steps`、`tool_calls` 等在 Phase 1b 之后引入。
+- 优雅关闭：取消运行中任务并标记 `failed(SHUTDOWN)`，不等待任务自然完成。
 
 ## 4. Fork 与上游同步策略
 
@@ -862,6 +912,7 @@ data: {"task_id":"tsk_...","run_id":"run_...","node":"retrieve","sequence":8,"ti
 - `tool.called`
 - `tool.completed`
 - `retrieval.completed`
+- `research.progress`（上游研究日志透传，MVP-0）
 - `reflection.completed`
 - `report.delta`
 - `task.completed`
@@ -1062,10 +1113,19 @@ MCP_ALLOWED_SERVERS=github,filesystem-readonly
 具体命令在 Phase 0/1 落地后更新（下为 PowerShell 形式）：
 
 ```powershell
-Copy-Item .env.example .env
-docker compose -f docker-compose.researchflow.yml up -d mysql redis qdrant
-alembic upgrade head
-python -m uvicorn backend.server.app:app --reload
+$PY = "D:\Anoconda\envs\researchflow\python.exe"
+& $PY -m pip install -r requirements.txt -r requirements-researchflow.txt
+Copy-Item .env.example .env   # 填写 RF_API_KEY、MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD、OPENAI_API_KEY、TAVILY_API_KEY
+docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis
+& $PY -m alembic -c researchflow/persistence/alembic.ini upgrade head
+& $PY -m researchflow          # 等价于 uvicorn researchflow.api.app:app --host $RF_HOST --port $RF_PORT
+```
+
+上游测试基线（断网）：
+
+```powershell
+$env:GPTR_BLOCK_NETWORK = "1"
+& $PY -m pytest tests -q -p no:cacheprovider -o addopts=""
 ```
 
 健康检查应明确区分：

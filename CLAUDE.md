@@ -6,14 +6,16 @@
 
 ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一层 Agent Orchestration Runtime：LangGraph 自适应工作流、Hybrid RAG（Qdrant）、Redis 多层缓存与事件流、MySQL 持久化、MCP Skill Registry、FastAPI Task API + SSE。
 
-**当前状态：Phase 0 进行中。** Fork 已并入本仓库（基线见 `docs/researchflow/UPSTREAM_BASELINE.md`），ResearchFlow 代码尚未开始；下一步是跑通上游、建立 Baseline 与 Adapter Mapping。
+**当前状态：Phase 1a（MVP-0）已完成并提交（仅本地，未推送）。** 已交付：Task API（创建/查询/取消，API Key，幂等）、进程内 Runner、GPTResearcher Adapter、Redis Streams + SSE、MySQL 持久化与可回滚迁移、健康检查、挂载上游 app；真实冒烟测试通过，性能与成本基线见 `docs/researchflow/UPSTREAM_BASELINE.md`。MVP-0 的实现简化见 DESIGN ADR-012。
+
+**下一阶段：Phase 2（统一 LangGraph 编排）** — 统一 `ResearchState`、ReAct 与 Plan-and-Execute、工作流路由、MySQL Checkpointer。开始前需按工作流程第 2 条先出计划并等待确认。
 
 ## 仓库布局速览
 
 - 上游代码（原样保留）：`gpt_researcher/`、`backend/`（FastAPI 入口 `backend/server/app.py`）、`multi_agents/`、`deep_agents/`、`skills/`、`mcp-server/`、`evals/`、`frontend/`、`tests/`。
 - 上游 `docs/` 是 Docusaurus 文档站点，不要在其中放 ResearchFlow 文档。
 - ResearchFlow 文档：`docs/researchflow/`（`DESIGN.md`、`UPSTREAM_BASELINE.md`、`UPSTREAM_CHANGES.md`、`UPSTREAM_README.md`）。
-- ResearchFlow 代码（待创建）：`researchflow/`、`tests/researchflow/`、`docker-compose.researchflow.yml`。
+- ResearchFlow 代码：`researchflow/`（`api/` 入口与路由、`services/tasks.py` 任务编排、`runtime/` Runner、`adapters/` 上游适配、`events/` Redis Stream 与 SSE、`persistence/` 模型/仓储/迁移）、`tests/researchflow/`（`unit/`、`integration/`）、`docker-compose.researchflow.yml`、`requirements-researchflow.txt`。
 - 理解上游时可参考上游提供的 `.claude/SKILL.md` 与 `.claude/references/`；其中与本文件冲突的规则以本文件为准。
 
 ## 已确认的架构决策
@@ -30,7 +32,10 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 | ADR-006 | 报告、文档文本、原始文件压缩存 MySQL 独立内容表，经 `BlobStore` 接口访问 |
 | ADR-007 | Phase 1 首个交付为 MVP-0 纵向切片 |
 | ADR-008 | 文档拆分：README / CLAUDE.md / docs/researchflow/ |
-| ADR-009 | Windows 原生 Python 3.11 + Docker Desktop；仓库 `core.autocrlf=false` |
+| ADR-009 | Windows 原生 Python 3.11（conda 环境 `D:\Anoconda\envs\researchflow`）+ Docker Desktop；仓库 `core.autocrlf=false`；不向 C 盘安装或写入任何文件 |
+| ADR-010 | 入口 `researchflow/api/app.py` 先注册 `/api/v1`、`/health`，再挂载上游 `backend.server.app:app`；不修改上游 app |
+| ADR-011 | Docker Desktop 数据盘位于 `E:\docker`；compose 只用命名卷 |
+| ADR-012 | MVP-0 技术细节（aiomysql、zlib、自实现 SSE、仅 127.0.0.1 等）与实现简化清单 |
 
 ## 工作流程（必须遵守）
 
@@ -38,6 +43,7 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 2. 编码前先给出：修改文件（区分新增文件与上游文件）、接口、迁移、测试计划，**等待确认后再编码**。
 3. 先检查真实目录结构与上游源码，不得假设设计文档中的路径已存在；设计与源码冲突时以源码为准，并记录适配决策。
 4. 交付时输出：修改摘要、关键设计决策、测试命令与结果、已知限制、下一步建议（不擅自实现下一步）。
+5. 提交策略：MVP-0 开发期间不做中间提交，整个 MVP-0 完成后统一提交；任何提交与推送都需用户明确要求。
 
 ## 上游代码规则
 
@@ -81,10 +87,37 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 
 ## 常用命令
 
-尚未确定。Phase 0 完成后在此补充：依赖安装、启动基础设施、迁移、运行服务、运行测试与 Eval 的命令。
+Python 解释器：`D:\Anoconda\envs\researchflow\python.exe`（下文记为 `$PY`）。
+
+```powershell
+# 安装依赖（需管理员权限；缓存与临时目录必须在 D 盘）
+$env:CONDA_PKGS_DIRS = "D:\Anoconda\pkgs"; $env:PIP_CACHE_DIR = "D:\pip\cache"
+$env:TEMP = "D:\softlink\Temp\UserTemp"; $env:TMP = $env:TEMP
+& $PY -m pip install -r requirements.txt -r requirements-researchflow.txt pytest pytest-asyncio
+
+# 断网测试（上游基线：见 docs/researchflow/UPSTREAM_BASELINE.md）
+# 首次需联网跑一次全量以预热 tiktoken o200k 缓存，否则多 6 个失败
+$env:CUSTOM_TIKTOKEN_CACHE_DIR = "D:\cache\tiktoken"
+$env:GPTR_BLOCK_NETWORK = "1"
+& $PY -m pytest tests -q -p no:cacheprovider -o addopts=""              # 全量：394 上游 passed + ResearchFlow，16 个已知失败
+& $PY -m pytest tests/researchflow -q -p no:cacheprovider -o addopts=""  # ResearchFlow 单元测试
+
+# 基础设施、迁移、启动（凭据在 .env）
+docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis
+& $PY -m alembic -c researchflow/persistence/alembic.ini upgrade head
+& $PY -m researchflow        # http://127.0.0.1:8000 ；上游 UI 与 /ws 仍在同一端口
+
+# 集成测试（需上面的 MySQL/Redis；DATABASE_URL 或 MYSQL_*、REDIS_URL 取自环境变量，不读 .env）
+$env:RF_INTEGRATION = "1"
+& $PY -m pytest tests/researchflow/integration -q -p no:cacheprovider -o addopts=""
+```
+
+注意：集成测试会对目标库执行迁移回滚再升级，不要指向有数据的库；可用独立 compose 项目（`docker compose -p researchflow-it ...`，结束后 `down -v`）。
 
 ## 开发环境
 
-- Windows 原生 Python 3.11（与上游 `.python-version` 一致）；基础设施（MySQL、Redis、Qdrant）使用 Docker Desktop。
+- Windows 原生 Python 3.11（与上游 `.python-version` 一致），环境 `D:\Anoconda\envs\researchflow`；不要使用或修改 `yolo` 等其他 conda 环境。
+- 基础设施（MySQL、Redis、Qdrant）使用 Docker Desktop，数据盘位于 `E:\docker`。
+- **禁止向 C 盘安装软件包、写缓存或数据**；新增工具若默认缓存到用户目录（如 tiktoken、HuggingFace），需通过环境变量指向 D/E 盘。
 - 终端命令可能在 PowerShell 或 Git Bash 中执行，注意语法差异；代码中路径处理使用 `pathlib`，保持跨平台。
 - 文件使用 LF 换行与 UTF-8 编码。

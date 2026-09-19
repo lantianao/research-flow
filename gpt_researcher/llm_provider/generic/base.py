@@ -63,6 +63,7 @@ NO_SUPPORT_TEMPERATURE_MODELS = [
     "gpt-5.4-pro",
     "gpt-5.5",
     "gpt-5.5-pro",
+    "gpt-5.6-luna",  # researchflow: default LLM; GPT-5 family accepts default temperature only
     # Claude 4.x family: Anthropic deprecates temperature on these models
     "claude-sonnet-4-5",
     "claude-sonnet-4-5-20250929",
@@ -87,6 +88,7 @@ SUPPORT_REASONING_EFFORT_MODELS = [
     "gpt-5.4-pro",
     "gpt-5.5",
     "gpt-5.5-pro",
+    "gpt-5.6-luna",  # researchflow: supports reasoning_effort (none..max, default medium)
 ]
 
 class ReasoningEfforts(Enum):

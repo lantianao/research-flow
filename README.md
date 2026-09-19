@@ -5,7 +5,7 @@
 
 ResearchFlow 基于 [GPT Researcher](https://github.com/assafelovic/gpt-researcher) 二次开发（GitHub Fork），目标是把 Deep Research 场景改造成更接近生产系统的 AI Agent 后端：可路由、可持久化、可恢复、可观测。
 
-> **项目状态：Phase 0（已完成 Fork，正在建立上游基线）。** 以下内容为规划目标，尚未实现。完整设计见 [docs/researchflow/DESIGN.md](docs/researchflow/DESIGN.md)。
+> **项目状态：MVP-0 已实现（任务 API、SSE、MySQL/Redis 持久化）。** 其余能力为规划目标。完整设计见 [docs/researchflow/DESIGN.md](docs/researchflow/DESIGN.md)。
 
 ## 规划能力
 
@@ -64,13 +64,14 @@ flowchart TB
 
 ## 快速开始
 
-尚未实现。目标流程（Phase 1 后更新）：
+MVP-0（任务 API + SSE，基于上游研究能力）：
 
 ```bash
-cp .env.example .env
-docker compose -f docker-compose.researchflow.yml up -d mysql redis qdrant
-alembic upgrade head
-python -m uvicorn backend.server.app:app --reload
+cp .env.example .env   # 填写 RF_API_KEY、MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD、OPENAI_API_KEY、TAVILY_API_KEY
+pip install -r requirements.txt -r requirements-researchflow.txt
+docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis
+python -m alembic -c researchflow/persistence/alembic.ini upgrade head
+python -m researchflow   # http://127.0.0.1:8000/api/v1/tasks
 ```
 
 ## 文档
