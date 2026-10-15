@@ -9,12 +9,12 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError
 
-from researchflow.adapters.research import ResearchAdapter, ResearchRequest
 from researchflow.api.schemas import CreateTaskRequest
 from researchflow.config import Settings
 from researchflow.errors import ErrorCode, RFError
 from researchflow.events.publisher import EventPublisher
 from researchflow.ids import new_id, utcnow
+from researchflow.orchestration.orchestrator import Orchestrator
 from researchflow.persistence.models import TERMINAL_STATUSES, AgentRun, RunStatus, Task
 from researchflow.persistence.repository import TaskRepository
 from researchflow.runtime.runner import TaskRunner
@@ -44,20 +44,21 @@ class TaskService:
         repo: TaskRepository,
         publisher: EventPublisher,
         runner: TaskRunner,
-        adapter: ResearchAdapter,
+        orchestrator: Orchestrator,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._settings = settings
         self._repo = repo
         self._publisher = publisher
         self._runner = runner
-        self._adapter = adapter
+        self._orchestrator = orchestrator
         self._clock = clock
         self._shutting_down = False
 
     async def create(
         self, request: CreateTaskRequest, user_id: str, idempotency_key: str | None
     ) -> tuple[Task, AgentRun]:
+        self._orchestrator.router.validate(request.workflow_type)  # 422 before anything is persisted
         digest = request_hash(request)
         if idempotency_key:
             replay = await self._replay(user_id, idempotency_key, digest)
@@ -75,7 +76,13 @@ class TaskService:
             request_hash=digest if idempotency_key else None,
             created_at=now,
         )
-        run = AgentRun(id=new_id("run"), task_id=task.id, workflow_type=WORKFLOW_TYPE, status=RunStatus.QUEUED, created_at=now)
+        run = AgentRun(
+            id=new_id("run"),
+            task_id=task.id,
+            workflow_type=request.workflow_type,  # replaced by the router's decision when the run starts
+            status=RunStatus.QUEUED,
+            created_at=now,
+        )
         try:
             await self._repo.create(task, run)
         except IntegrityError:
@@ -87,9 +94,16 @@ class TaskService:
 
         logger.info("task created", extra={"task_id": task.id, "run_id": run.id})
         await self._publisher.publish(task.id, run.id, "task.queued")
-        research = ResearchRequest(query=task.query, report_type=task.report_type, report_source=task.report_source)
-        self._runner.submit(run.id, lambda: self._execute(task.id, run.id, research))
+        self._submit(task, run)
         return task, run
+
+    def _submit(self, task: Task, run: AgentRun, resume: bool = False) -> None:
+        self._runner.submit(
+            run.id,
+            lambda: self._execute(
+                task.id, run.id, task.user_id, task.query, run.workflow_type, resume=resume
+            ),
+        )
 
     async def _replay(self, user_id: str, key: str, digest: str) -> tuple[Task, AgentRun] | None:
         existing = await self._repo.find_by_idempotency_key(user_id, key)
@@ -121,10 +135,12 @@ class TaskService:
             await self._finish(task.id, run.id, RunStatus.CANCELLED)
         return await self.get(task_id, user_id)
 
-    async def _execute(self, task_id: str, run_id: str, request: ResearchRequest) -> None:
-        if not await self._repo.mark_running(run_id, self._clock()):
+    async def _execute(
+        self, task_id: str, run_id: str, user_id: str, query: str, workflow_type: str, *, resume: bool = False
+    ) -> None:
+        if not resume and not await self._repo.mark_running(run_id, self._clock()):
             return
-        await self._publisher.publish(task_id, run_id, "task.started")
+        await self._publisher.publish(task_id, run_id, "task.resumed" if resume else "task.started")
         started = time.monotonic()
 
         async def emit(event_type: str, payload: dict[str, Any]) -> None:
@@ -132,7 +148,19 @@ class TaskService:
 
         try:
             async with asyncio.timeout(self._settings.max_run_seconds):
-                result = await self._adapter.run(request, emit)
+                if resume:
+                    result = await self._orchestrator.resume(
+                        run_id=run_id, emit=emit, workflow=workflow_type, query=query, task_id=task_id, user_id=user_id
+                    )
+                else:
+                    result = await self._orchestrator.run(
+                        task_id=task_id,
+                        run_id=run_id,
+                        user_id=user_id,
+                        query=query,
+                        requested_workflow=workflow_type,
+                        emit=emit,
+                    )
         except asyncio.CancelledError:
             if self._shutting_down:
                 await self._finish(task_id, run_id, RunStatus.FAILED, ErrorCode.SHUTDOWN, "Server shut down during the run")
@@ -176,8 +204,30 @@ class TaskService:
             await self._publisher.publish(task_id, run_id, _TERMINAL_EVENT[status], payload)
 
     async def recover_orphans(self) -> None:
-        """Fail runs left active by a previous process (single-instance MVP, DESIGN §15.4)."""
-        orphans = await self._repo.fail_active_runs(self._clock(), ErrorCode.ORPHANED, "Server restarted during the run")
+        """Resume or fail runs left active by a previous process (DESIGN §15.4, ADR-013).
+
+        Resuming needs a checkpoint, `RESUME_ORPHAN_RUNS`, and a run that has not
+        already used up its resume attempts; everything else is failed as ORPHANED.
+        """
+        resumable = []
+        if self._settings.resume_orphan_runs and self._orchestrator.can_resume:
+            resumable = await self._repo.list_active_runs()
+
+        resumed: set[str] = set()
+        for task, run in resumable:
+            if run.resume_count >= self._settings.max_resumes:
+                continue
+            if not await self._orchestrator.has_checkpoint(run.id):
+                continue
+            await self._repo.increment_resume_count(run.id)
+            await self._repo.mark_running(run.id, self._clock())  # no-op when it was already running
+            self._submit(task, run, resume=True)
+            resumed.add(run.id)
+            logger.info("resuming orphaned run", extra={"task_id": task.id, "run_id": run.id})
+
+        orphans = await self._repo.fail_active_runs(
+            self._clock(), ErrorCode.ORPHANED, "Server restarted during the run", exclude_run_ids=resumed
+        )
         for task_id, run_id in orphans:
             await self._publisher.publish(task_id, run_id, "task.failed", {"error_code": ErrorCode.ORPHANED})
         if orphans:

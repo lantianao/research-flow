@@ -102,6 +102,7 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 | ADR-010 | ResearchFlow 入口挂载上游 FastAPI app，不修改上游 app | 已确认 |
 | ADR-011 | Docker Desktop 数据盘位于 `E:\docker`，不使用 C 盘 | 已确认 |
 | ADR-012 | MVP-0 技术细节与实现简化 | 已确认 |
+| ADR-013 | Phase 2 编排：子问题复用上游、社区 MySQL Checkpointer、默认恢复、ReAct 两工具 | 已确认 |
 
 ### ADR-001：Fork 路线
 
@@ -221,6 +222,28 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 - 事件流（§16.4）：SSE 以 0.5 s 间隔非阻塞 `XREAD` 轮询；保留通过 `XADD MAXLEN ~` + 每次写入刷新 Key 过期时间实现（滑动 24 h），未使用 `MINID`；MySQL 状态检查在每个心跳周期进行，Redis 不可用时退化为快照 + 由 MySQL 合成终态事件。
 - 数据模型（§14.1）：MVP-0 只建 `tasks`、`agent_runs`、`reports`、`report_contents`；任务状态只存于 `agent_runs.status`（一个任务一次运行）。`run_steps`、`tool_calls` 等在 Phase 1b 之后引入。
 - 优雅关闭：取消运行中任务并标记 `failed(SHUTDOWN)`，不等待任务自然完成。
+
+### ADR-013：Phase 2 编排决策
+
+**决策（2026-09-19 确认）**
+
+| 项 | 决定 |
+|---|---|
+| Plan-and-Execute 执行单元 | 每个子问题一次完整上游研究（`GPTResearcher(report_type="subtopic_report", parent_query=...)`），复用 MVP-0 的 `GPTResearcherAdapter`；默认最多 3 个子问题 |
+| Checkpointer | 社区 `langgraph-checkpoint-mysql` 的 `AIOMySQLSaver` |
+| 重启恢复 | 默认从 Checkpoint 续跑（`RESUME_ORPHAN_RUNS=true`），每个 run 最多 `MAX_RESUMES=1` 次，其余标记 `ORPHANED` |
+| ReAct 工具 | `web_search`（上游 `quick_search`）与 `fetch_page`（上游 `scrape_urls` + `validate_url`），均为只读幂等 |
+| 持久化模式 | LangGraph `durability="sync"`：每个任务完成即落盘，避免进程被杀时丢失已完成子问题 |
+| 时间精度 | 所有 DateTime 列在 MySQL 上为 `DATETIME(6)`（迁移 0003）。MySQL 默认的秒级精度会截断时间戳并打乱同秒内步骤的排序 |
+
+**状态模型**：新建 `researchflow/orchestration/state.py:ResearchState`，不复用 `multi_agents/memory/research.py:ResearchState`——后者面向报告排版（title/headers/introduction），与编排语义不同，并存会违反"不维护两套同义模型"的规则。并行写入字段（`step_results`、`tool_results`、`source_urls`、`errors`、`tool_call_count`）均声明 reducer。
+
+**偏离与限制**
+
+- **偏离 ADR-004**：Checkpoint 表由库的 `setup()` 创建，不纳入 Alembic。Alembic 只管理 ResearchFlow 自身的表；重建环境时 `setup()` 幂等执行。
+- **恢复是 at-least-once**：进程在一个超步中途被杀时，该超步内已完成但未落盘的子问题可能重跑；已完成的超步（如 planner）不会重跑。因此工具与子问题研究必须保持只读幂等。
+- **Replanner 最多触发一次**，且仅在"全部子问题失败且无任何成功证据"时触发。
+- **全部子问题失败视为运行失败**（`RESEARCH_FAILED`），不返回空报告；部分失败则输出 partial 报告。
 
 ## 4. Fork 与上游同步策略
 
@@ -904,15 +927,17 @@ data: {"task_id":"tsk_...","run_id":"run_...","node":"retrieve","sequence":8,"ti
 - `task.snapshot`（连接或恢复时根据 MySQL 生成，不写入 Stream）
 - `task.queued`
 - `task.started`
-- `workflow.selected`
+- `task.resumed`（从 Checkpoint 续跑，Phase 2）
+- `workflow.selected`（含 reason、confidence、degraded_from，Phase 2）
 - `plan.created`
-- `step.started`
+- `step.started`（图节点，Phase 2）
 - `step.completed`
 - `step.failed`
-- `tool.called`
-- `tool.completed`
+- `tool.called`（含 arguments_hash，不含原始参数）
+- `tool.completed`（含 status、latency_ms、error_code）
 - `retrieval.completed`
-- `research.progress`（上游研究日志透传，MVP-0）
+- `research.started` / `research.completed`（一次上游研究的起止，Phase 2）
+- `research.progress`（上游研究日志透传，消息截断 500 字符）
 - `reflection.completed`
 - `report.delta`
 - `task.completed`

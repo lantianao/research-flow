@@ -12,7 +12,10 @@ services:
       MYSQL_USER: ${MYSQL_USER:-researchflow}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
-    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--max-allowed-packet=64M"]
+    # Keep MySQL 8.4's default collation (utf8mb4_0900_ai_ci): the LangGraph MySQL
+    # checkpointer compares json_extract() results -- always utf8mb4_0900_ai_ci --
+    # with character columns, and any other server collation raises error 1267.
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci", "--max-allowed-packet=64M"]
     ports:
       - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
     volumes:

@@ -73,6 +73,27 @@ ResearchFlow 加入后的回归判断标准：上游测试 passed ≥ 394，且 
 
 该组数据是 Phase 4（缓存）与后续性能优化的对比基准；更换模型、检索器或报告类型后需重新测量。
 
+## Phase 2 编排基线（2026-10-14）
+
+两种工作流各跑一次真实查询（`gpt-5.6-luna` + Tavily，真实 MySQL/Redis + MySQL Checkpointer）。
+
+| 项 | ReAct | Plan-and-Execute |
+|---|---|---|
+| 查询 | "What is the default consumer group behaviour of Redis Streams XREADGROUP?" | "Compare Redis Streams and Apache Kafka for event-driven microservices" |
+| 路由 | 规则：短的单一事实问题（confidence 1.0） | 规则：请求对比/结构化研究 |
+| 端到端延迟 | 17.8 s | 62.5 s |
+| 报告规模 | 918 字符 / 5 个来源 | 59107 字符 / 31 个来源 |
+| 执行路径 | agent → web_search → agent → fetch_page → agent(final) → finalize | planner(3 子问题) → 3×execute_step 并行 → finalize |
+| 工具调用 | `web_search` 2125 ms、`fetch_page` 313 ms，均 succeeded | 无（子问题走上游完整研究） |
+| 事件数 | 20（含 2×tool.called/completed） | 273（含 250 条 report.delta、3 次 research.started/completed、心跳） |
+| 记录成本 | 0.0091 USD | 0.0118 USD |
+
+并行证据：三个 `execute_step` 的 `started_at` 同为 `03:38:40.20x`，各耗时 51–58 s；串行执行需 150 s 以上。
+
+**成本数字的口径说明**：上述两次运行发生在"上游子问题成本未计入"的修复之前，Plan-and-Execute 的 0.0118 USD 只包含编排层（router/planner/agent）的 LLM 调用。修复后 `cost_usd` = 编排层成本 + 各子问题上游研究成本之和；按 MVP-0 的单次研究成本 0.0586 USD 估算，同类 3 子问题任务的真实成本约 0.18–0.20 USD。下次冒烟时重新测量并更新本表。
+
+Tavily 搜索额度：ReAct 1 次；Plan-and-Execute 约 10–20 次（每个子问题由上游生成多个子查询）。
+
 ## Phase 0 待补充
 
 - [x] 上游依赖安装方式与实际成功的安装命令

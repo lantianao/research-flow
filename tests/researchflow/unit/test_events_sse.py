@@ -30,12 +30,18 @@ async def test_stream_replays_all_events_of_finished_task(harness_factory):
     assert events[0]["id"] is None
     assert events[0]["data"]["status"] == "succeeded"
     names = [e["event"] for e in events[1:]]
-    assert names == ["task.queued", "task.started", "research.progress", "report.delta", "task.completed"]
+    assert names[:3] == ["task.queued", "task.started", "workflow.selected"]
+    assert names[-1] == "task.completed"
+    # research.progress/report.delta come from the (faked) upstream research pass
+    assert {"plan.created", "step.started", "step.completed", "research.progress", "report.delta"} <= set(names)
+    assert names.index("workflow.selected") < names.index("plan.created") < names.index("research.progress")
     sequences = [e["data"]["sequence"] for e in events[1:]]
-    assert sequences == [1, 2, 3, 4, 5]
+    assert sequences == sorted(sequences) and sequences[0] == 1
     assert all(e["id"] for e in events[1:])
     assert all(e["data"]["run_id"] == created["run_id"] for e in events[1:])
-    assert events[-1]["data"]["payload"] == {"report_chars": len("# Report\n\nwhat is mvp-0"), "source_count": 2, "cost_usd": 0.01}
+    selected = next(e for e in events if e["event"] == "workflow.selected")
+    assert selected["data"]["payload"]["workflow"] == "plan_execute"
+    assert events[-1]["data"]["payload"]["source_count"] == 2
 
 
 async def test_stream_resumes_after_last_event_id(harness_factory):
@@ -48,7 +54,9 @@ async def test_stream_resumes_after_last_event_id(harness_factory):
 
     assert resumed[0]["event"] == "task.snapshot"
     assert resumed[0]["data"]["events_truncated"] is False
-    assert [e["event"] for e in resumed[1:]] == ["research.progress", "report.delta", "task.completed"]
+    resumed_names = [e["event"] for e in resumed[1:]]
+    full_names = [e["event"] for e in full[1:]]
+    assert resumed_names == full_names[full_names.index("task.started") + 1 :]
 
 
 async def test_stream_flags_truncation_when_last_event_id_expired(harness_factory):

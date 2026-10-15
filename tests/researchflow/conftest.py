@@ -19,10 +19,13 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from researchflow.adapters.research import EmitEvent, ResearchRequest, ResearchResult
+from researchflow.adapters.tools import ToolOutcome
 from researchflow.api.app import create_app
 from researchflow.config import Settings
+from researchflow.orchestration.orchestrator import Orchestrator
 from researchflow.persistence.db import create_session_factory
 from researchflow.persistence.models import Base
+from researchflow.persistence.repository import TaskRepository
 
 API_KEY = "test-key"
 AUTH = {"Authorization": f"Bearer {API_KEY}"}
@@ -43,7 +46,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @dataclass
 class FakeAdapter:
-    """Emits a progress event, optionally blocks on `gate`, then returns or raises."""
+    """Stands in for upstream research: emits progress, optionally blocks, returns or raises.
+
+    Used both as the sub-question researcher (Plan-and-Execute) and, via FakeOrchestrator,
+    as the whole research step.
+    """
 
     gate: asyncio.Event | None = None
     error: Exception | None = None
@@ -60,6 +67,59 @@ class FakeAdapter:
             raise self.error
         await emit("report.delta", {"delta": "# Report\n"})
         return ResearchResult(report_markdown=f"# Report\n\n{request.query}", source_urls=["https://b.example", "https://a.example"], cost_usd=0.01)
+
+    async def research_subquery(self, question: str, parent_query: str, emit: EmitEvent) -> ResearchResult:
+        return await self.run(ResearchRequest(query=question, report_type="subtopic_report", report_source="web"), emit)
+
+
+@dataclass
+class FakeLLM:
+    """Structured-output stand-in.
+
+    `responses` is a script consumed in order (a `None` entry simulates a model or
+    parse failure). Once it is empty the LLM answers plausibly based on which prompt
+    it sees, so tests only script the decisions they actually care about.
+    """
+
+    responses: list[dict[str, Any] | None] = field(default_factory=list)
+    calls: list[tuple[str, str]] = field(default_factory=list)
+    auto: bool = True
+
+    async def json(self, system: str, user: str, *, max_tokens: int = 1000) -> dict[str, Any] | None:
+        self.calls.append((system, user))
+        if self.responses:
+            return self.responses.pop(0)
+        if not self.auto:
+            return None
+        question = user.split(":", 1)[-1].strip().splitlines()[0]
+        if system.startswith("Classify"):
+            return {"workflow": "plan_execute", "confidence": 0.9, "reasons": ["auto"]}
+        if system.startswith("You plan research"):
+            return {"sub_questions": [{"objective": question, "success_criteria": "answered"}], "reason": "auto"}
+        if system.startswith("Some sub-questions failed"):
+            return {"sub_questions": [], "reason": "auto"}
+        if system.startswith("You are a research agent"):
+            return {"action": "final", "answer": f"# Answer\n\n{question}", "sources": ["https://a.example"]}
+        return None
+
+
+@dataclass
+class FakeToolBox:
+    search_result: ToolOutcome = field(
+        default_factory=lambda: ToolOutcome(status="succeeded", content="[1] Result (https://a.example)", source_urls=["https://a.example"])
+    )
+    page_result: ToolOutcome = field(
+        default_factory=lambda: ToolOutcome(status="succeeded", content="page text", source_urls=["https://a.example"])
+    )
+    calls: list[tuple[str, str]] = field(default_factory=list)
+
+    async def web_search(self, query: str) -> ToolOutcome:
+        self.calls.append(("web_search", query))
+        return self.search_result
+
+    async def fetch_page(self, url: str) -> ToolOutcome:
+        self.calls.append(("fetch_page", url))
+        return self.page_result
 
 
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
@@ -82,9 +142,15 @@ class Harness:
     settings: Settings
     redis: FakeAsyncRedis
     app: Any
+    llm: Any = None
+    orchestrator: Any = None
 
-    async def create(self, query: str = "what is mvp-0", **headers: str) -> dict[str, Any]:
-        response = await self.client.post("/api/v1/tasks", json={"query": query}, headers={**AUTH, **headers})
+    # The default query hits the "comparison" routing rule, i.e. Plan-and-Execute.
+    async def create(self, query: str = "compare mvp-0 and phase 2", workflow_type: str | None = None, **headers: str) -> dict[str, Any]:
+        body: dict[str, Any] = {"query": query}
+        if workflow_type:
+            body["workflow_type"] = workflow_type
+        response = await self.client.post("/api/v1/tasks", json=body, headers={**AUTH, **headers})
         assert response.status_code == 202, response.text
         return response.json()
 
@@ -137,6 +203,9 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
         redis: Any = None,
         mount_upstream: bool = False,
         before_start: Callable[[Settings], Any] | None = None,
+        llm: FakeLLM | None = None,
+        tools: FakeToolBox | None = None,
+        checkpoint_saver: Any = None,
         **setting_overrides: Any,
     ) -> AsyncIterator[Harness]:
         settings = make_settings(tmp_path, **setting_overrides)
@@ -144,20 +213,33 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
         if before_start is not None:
             await before_start(settings)
         engine = create_async_engine(settings.resolved_database_url(), poolclass=NullPool)
+        session_factory = create_session_factory(engine)
         fake_redis = redis if redis is not None else FakeAsyncRedis(decode_responses=True)
         adapter = adapter or FakeAdapter()
+        llm = llm if llm is not None else FakeLLM()
+        orchestrator = Orchestrator(
+            settings=settings,
+            repo=TaskRepository(session_factory),
+            llm=llm,
+            tools=tools or FakeToolBox(),
+            research_subquery=adapter.research_subquery,
+            checkpointer=checkpoint_saver,
+        )
         app = create_app(
             settings,
-            adapter=adapter,
+            orchestrator=orchestrator,
+            checkpoint_saver=checkpoint_saver,
             redis=fake_redis,
-            session_factory=create_session_factory(engine),
+            session_factory=session_factory,
             mount_upstream=mount_upstream,
         )
         try:
             async with app.router.lifespan_context(app):
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://rf.test") as client:
-                    yield Harness(client=client, adapter=adapter, settings=settings, redis=fake_redis, app=app)
+                    yield Harness(
+                        client=client, adapter=adapter, settings=settings, redis=fake_redis, app=app, llm=llm, orchestrator=orchestrator
+                    )
         finally:
             await engine.dispose()
 

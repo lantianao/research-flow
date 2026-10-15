@@ -8,9 +8,11 @@ class CreateTaskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(min_length=1, max_length=4000)
-    # MVP-0 supports only web research reports; other upstream types come in later phases.
+    # Only web research reports for now; other upstream types come in later phases.
     report_type: Literal["research_report"] = "research_report"
     report_source: Literal["web"] = "web"
+    # "auto" lets the router choose; an explicit workflow that is disabled returns 422.
+    workflow_type: Literal["auto", "react", "plan_execute"] = "auto"
 
 
 class TaskCreatedResponse(BaseModel):
@@ -31,6 +33,16 @@ class ReportOut(BaseModel):
     source_urls: list[str]
 
 
+class StepOut(BaseModel):
+    step_key: str
+    node: str
+    status: str
+    attempt: int
+    started_at: datetime
+    finished_at: datetime | None
+    summary: str | None
+
+
 class TaskResponse(BaseModel):
     task_id: str
     run_id: str
@@ -38,9 +50,14 @@ class TaskResponse(BaseModel):
     query: str
     report_type: str
     report_source: str
+    workflow_type: str
+    route_reason: str | None
+    route_confidence: float | None
+    degraded_from: str | None
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
     cost_usd: float | None
     error: ErrorInfo | None
     report: ReportOut | None
+    steps: list[StepOut] = []

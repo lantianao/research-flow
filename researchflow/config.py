@@ -26,6 +26,17 @@ class Settings(BaseSettings):
 
     max_concurrent_runs: int = Field(2, alias="MAX_CONCURRENT_RUNS", ge=1)
     max_run_seconds: float = Field(600, alias="MAX_RUN_SECONDS", gt=0)
+
+    # Orchestration (Phase 2)
+    enabled_workflows: str = Field("react,plan_execute", alias="ENABLED_WORKFLOWS")
+    max_tool_calls: int = Field(30, alias="MAX_TOOL_CALLS", ge=1)
+    max_react_iterations: int = Field(8, alias="MAX_REACT_ITERATIONS", ge=1)
+    max_parallel_steps: int = Field(3, alias="MAX_PARALLEL_STEPS", ge=1)
+    max_plan_steps: int = Field(3, alias="MAX_PLAN_STEPS", ge=1)
+    router_confidence_threshold: float = Field(0.6, alias="ROUTER_CONFIDENCE_THRESHOLD", ge=0, le=1)
+    checkpoint_enabled: bool = Field(True, alias="CHECKPOINT_ENABLED")
+    resume_orphan_runs: bool = Field(True, alias="RESUME_ORPHAN_RUNS")
+    max_resumes: int = Field(1, alias="MAX_RESUMES", ge=0)
     idempotency_retention_hours: int = Field(24, alias="IDEMPOTENCY_RETENTION_HOURS", ge=1)
     sse_stream_retention_seconds: int = Field(86400, alias="SSE_STREAM_RETENTION_SECONDS", ge=60)
     sse_stream_maxlen: int = Field(10000, alias="SSE_STREAM_MAXLEN", ge=100)
@@ -42,6 +53,9 @@ class Settings(BaseSettings):
 
     def stream_key(self, run_id: str) -> str:
         return f"rf:{self.app_env}:events:{run_id}"
+
+    def workflows(self) -> tuple[str, ...]:
+        return tuple(name.strip() for name in self.enabled_workflows.split(",") if name.strip())
 
 
 @lru_cache

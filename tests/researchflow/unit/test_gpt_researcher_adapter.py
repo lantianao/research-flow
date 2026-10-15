@@ -41,17 +41,15 @@ async def test_maps_upstream_output_to_events(monkeypatch: pytest.MonkeyPatch) -
     kwargs = FakeGPTResearcher.instances[-1].kwargs
     assert (kwargs["query"], kwargs["report_type"], kwargs["report_source"]) == ("q", "research_report", "web")
     assert [name for name, _ in emitted] == [
-        "step.started",
+        "research.started",
         "research.progress",
-        "step.completed",
-        "step.started",
         "report.delta",
-        "step.completed",
+        "research.completed",
     ]
     progress = emitted[1][1]
     assert progress["kind"] == "starting_research"
     assert len(progress["message"]) == MAX_PROGRESS_CHARS
-    assert emitted[4][1] == {"delta": "# Title\n"}
+    assert emitted[2][1] == {"delta": "# Title\n"}
     assert result.report_markdown == "# Title\nbody"
     assert result.source_urls == ["https://example.com"]
     assert result.cost_usd == 0.02

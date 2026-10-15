@@ -6,16 +6,19 @@
 
 ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一层 Agent Orchestration Runtime：LangGraph 自适应工作流、Hybrid RAG（Qdrant）、Redis 多层缓存与事件流、MySQL 持久化、MCP Skill Registry、FastAPI Task API + SSE。
 
-**当前状态：Phase 1a（MVP-0）已完成并提交（仅本地，未推送）。** 已交付：Task API（创建/查询/取消，API Key，幂等）、进程内 Runner、GPTResearcher Adapter、Redis Streams + SSE、MySQL 持久化与可回滚迁移、健康检查、挂载上游 app；真实冒烟测试通过，性能与成本基线见 `docs/researchflow/UPSTREAM_BASELINE.md`。MVP-0 的实现简化见 DESIGN ADR-012。
+**当前状态：Phase 2（LangGraph 编排）代码已实现，未提交。** MVP-0 已提交（`77993e2b`）。Phase 2 新增：统一 `ResearchState`（带 reducer）、ReAct 与 Plan-and-Execute 两图、工作流路由（规则 + 分类器 + 降级）、`run_steps`/`tool_calls` 审计、MySQL Checkpointer 与重启续跑。实现决策与限制见 DESIGN ADR-013。
 
-**下一阶段：Phase 2（统一 LangGraph 编排）** — 统一 `ResearchState`、ReAct 与 Plan-and-Execute、工作流路由、MySQL Checkpointer。开始前需按工作流程第 2 条先出计划并等待确认。
+单元测试 49 通过、集成测试在真实 MySQL/Redis 上通过（含 Checkpointer 与迁移 0001–0003 往返），上游回归 443 通过 / 16 个已知失败（基线内）。
+
+**未完成**：真实 LLM 冒烟（两个查询，约 0.2–0.4 美元，需用户同意）、Phase 2 统一提交。
 
 ## 仓库布局速览
 
 - 上游代码（原样保留）：`gpt_researcher/`、`backend/`（FastAPI 入口 `backend/server/app.py`）、`multi_agents/`、`deep_agents/`、`skills/`、`mcp-server/`、`evals/`、`frontend/`、`tests/`。
 - 上游 `docs/` 是 Docusaurus 文档站点，不要在其中放 ResearchFlow 文档。
 - ResearchFlow 文档：`docs/researchflow/`（`DESIGN.md`、`UPSTREAM_BASELINE.md`、`UPSTREAM_CHANGES.md`、`UPSTREAM_README.md`）。
-- ResearchFlow 代码：`researchflow/`（`api/` 入口与路由、`services/tasks.py` 任务编排、`runtime/` Runner、`adapters/` 上游适配、`events/` Redis Stream 与 SSE、`persistence/` 模型/仓储/迁移）、`tests/researchflow/`（`unit/`、`integration/`）、`docker-compose.researchflow.yml`、`requirements-researchflow.txt`。
+- ResearchFlow 代码：`researchflow/`（`api/` 入口与路由、`services/tasks.py` 任务生命周期、`orchestration/` 状态/预算/路由/图/Checkpoint、`runtime/` Runner、`adapters/` 上游适配与工具、`events/` Redis Stream 与 SSE、`persistence/` 模型/仓储/迁移）、`tests/researchflow/`（`unit/`、`integration/`）、`docker-compose.researchflow.yml`、`requirements-researchflow.txt`。
+- 图节点通过 LangGraph `runtime.context["rf"]`（`orchestration/context.py:RunContext`）拿到仓储、事件、预算与工具；State 里只放可序列化数据。
 - 理解上游时可参考上游提供的 `.claude/SKILL.md` 与 `.claude/references/`；其中与本文件冲突的规则以本文件为准。
 
 ## 已确认的架构决策
@@ -36,6 +39,7 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 | ADR-010 | 入口 `researchflow/api/app.py` 先注册 `/api/v1`、`/health`，再挂载上游 `backend.server.app:app`；不修改上游 app |
 | ADR-011 | Docker Desktop 数据盘位于 `E:\docker`；compose 只用命名卷 |
 | ADR-012 | MVP-0 技术细节（aiomysql、zlib、自实现 SSE、仅 127.0.0.1 等）与实现简化清单 |
+| ADR-013 | Phase 2：子问题走上游 `subtopic_report`、社区 AIOMySQLSaver、默认恢复（上限 1 次）、ReAct 两工具、`durability="sync"`；恢复为 at-least-once |
 
 ## 工作流程（必须遵守）
 

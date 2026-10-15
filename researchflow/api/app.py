@@ -11,12 +11,15 @@ from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from researchflow.adapters.research import ResearchAdapter
+from langgraph.checkpoint.base import BaseCheckpointSaver
+
 from researchflow.api.routes import api_router, health_router
 from researchflow.config import Settings, get_settings
 from researchflow.errors import ErrorCode, RFError
 from researchflow.events.publisher import EventPublisher
 from researchflow.ids import new_id
+from researchflow.orchestration.checkpoint import checkpointer
+from researchflow.orchestration.orchestrator import Orchestrator
 from researchflow.persistence.db import create_engine, create_session_factory
 from researchflow.persistence.repository import TaskRepository
 from researchflow.runtime.runner import InProcessTaskRunner
@@ -37,7 +40,8 @@ def _error(request: Request, status_code: int, code: str, message: str) -> JSONR
 def create_app(
     settings: Settings | None = None,
     *,
-    adapter: ResearchAdapter | None = None,
+    orchestrator: Orchestrator | None = None,
+    checkpoint_saver: BaseCheckpointSaver | None = None,
     redis: Redis | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     mount_upstream: bool = True,
@@ -65,18 +69,14 @@ def create_app(
 
             repo = TaskRepository(sessions)
             publisher = EventPublisher(redis_client, settings)
-            if adapter is None:
-                from researchflow.adapters.gpt_researcher import GPTResearcherAdapter  # noqa: PLC0415
-
-                research_adapter: ResearchAdapter = GPTResearcherAdapter()
-            else:
-                research_adapter = adapter
+            saver = await stack.enter_async_context(checkpointer(settings)) if checkpoint_saver is None else checkpoint_saver
+            run_orchestrator = orchestrator or Orchestrator(settings=settings, repo=repo, checkpointer=saver)
             service = TaskService(
                 settings=settings,
                 repo=repo,
                 publisher=publisher,
                 runner=InProcessTaskRunner(settings.max_concurrent_runs),
-                adapter=research_adapter,
+                orchestrator=run_orchestrator,
             )
             app.state.settings = settings
             app.state.repo = repo

@@ -28,11 +28,15 @@ async def test_create_runs_to_completion(harness_factory):
         assert created["events_url"] == f"/api/v1/tasks/{created['task_id']}/events"
 
         body = await h.wait_status(created["task_id"], "succeeded")
-    assert body["report"]["content"] == "# Report\n\ncompare agents"
+    assert "# Report\n\ncompare agents" in body["report"]["content"]  # the sub-report, composed into the final report
     assert body["report"]["source_urls"] == ["https://a.example", "https://b.example"]
-    assert body["cost_usd"] == 0.01
     assert body["error"] is None
     assert body["started_at"] and body["finished_at"]
+    # Routing is recorded and the graph's steps are auditable
+    assert body["workflow_type"] == "plan_execute"
+    assert "comparison" in body["route_reason"]
+    assert [step["node"] for step in body["steps"]] == ["planner", "execute_step", "finalize"]
+    assert all(step["status"] == "succeeded" for step in body["steps"])
 
 
 async def test_unsupported_report_type_is_rejected(harness_factory):
@@ -105,12 +109,16 @@ async def test_cancel_finished_task_is_a_no_op(harness_factory):
     assert response.json()["status"] == "succeeded"
 
 
-async def test_adapter_error_fails_run_with_code(harness_factory):
+async def test_research_error_fails_run_with_code(harness_factory):
+    """Every sub-question failing is a failed run, not an empty report."""
     async with harness_factory(adapter=FakeAdapter(error=RuntimeError("search provider down"))) as h:
         created = await h.create()
         body = await h.wait_status(created["task_id"], "failed")
-    assert body["error"] == {"code": "RESEARCH_FAILED", "message": "RuntimeError: search provider down"}
+        steps = body["steps"]
+    assert body["error"]["code"] == "RESEARCH_FAILED"
+    assert "search provider down" in body["error"]["message"]
     assert body["report"] is None
+    assert [s["status"] for s in steps if s["node"] == "execute_step"] == ["failed"]
 
 
 async def test_run_timeout_fails_run(harness_factory):
@@ -157,3 +165,30 @@ async def test_health_endpoints(harness_factory):
     assert live.json() == {"status": "ok"}
     assert ready.status_code == 200
     assert ready.json()["checks"] == {"mysql": "ok", "redis": "ok"}
+
+
+async def test_workflow_type_is_validated_against_enabled_workflows(harness_factory):
+    async with harness_factory(ENABLED_WORKFLOWS="plan_execute") as h:
+        disabled = await h.client.post(
+            "/api/v1/tasks", json={"query": "q", "workflow_type": "react"}, headers=AUTH
+        )
+        unknown = await h.client.post(
+            "/api/v1/tasks", json={"query": "q", "workflow_type": "reflective"}, headers=AUTH
+        )
+    assert disabled.status_code == 422
+    assert disabled.json()["error"]["code"] == "INVALID_REQUEST"
+    assert "not enabled" in disabled.json()["error"]["message"]
+    assert unknown.status_code == 422  # rejected by the schema before reaching the router
+
+
+async def test_workflow_type_takes_part_in_the_idempotency_hash(harness_factory):
+    async with harness_factory() as h:
+        first = await h.create("compare a and b", workflow_type="plan_execute", **{"Idempotency-Key": "k"})
+        conflict = await h.client.post(
+            "/api/v1/tasks",
+            json={"query": "compare a and b", "workflow_type": "react"},
+            headers={**AUTH, "Idempotency-Key": "k"},
+        )
+        await h.wait_status(first["task_id"], "succeeded")
+    assert conflict.status_code == 422
+    assert conflict.json()["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"

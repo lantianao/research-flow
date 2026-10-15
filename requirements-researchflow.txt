@@ -8,6 +8,9 @@ alembic>=1.13.0
 # Events
 redis>=5.0.0
 
+# Orchestration (Phase 2): LangGraph checkpoints in MySQL (ADR-013)
+langgraph-checkpoint-mysql[aiomysql]>=3.0.0
+
 # Tests
 aiosqlite>=0.20.0
 fakeredis>=2.26.0

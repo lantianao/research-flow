@@ -10,6 +10,7 @@ from researchflow.api.schemas import (
     CreateTaskRequest,
     ErrorInfo,
     ReportOut,
+    StepOut,
     TaskCreatedResponse,
     TaskResponse,
 )
@@ -47,11 +48,24 @@ async def create_task(
 @api_router.get("/tasks/{task_id}", response_model=TaskResponse)
 async def get_task(task_id: str, request: Request, user_id: UserId) -> TaskResponse:
     task, run = await _service(request).get(task_id, user_id)
+    repo = request.app.state.repo
     report = None
     if run.status == RunStatus.SUCCEEDED:
-        stored = await request.app.state.repo.get_report(run.id)
+        stored = await repo.get_report(run.id)
         if stored:
             report = ReportOut(format=stored.format, content=stored.content, source_urls=stored.source_urls)
+    steps = [
+        StepOut(
+            step_key=step.step_key,
+            node=step.node_name,
+            status=step.status,
+            attempt=step.attempt,
+            started_at=step.started_at,
+            finished_at=step.finished_at,
+            summary=step.output_summary,
+        )
+        for step in await repo.list_steps(run.id)
+    ]
     return TaskResponse(
         task_id=task.id,
         run_id=run.id,
@@ -59,6 +73,11 @@ async def get_task(task_id: str, request: Request, user_id: UserId) -> TaskRespo
         query=task.query,
         report_type=task.report_type,
         report_source=task.report_source,
+        workflow_type=run.workflow_type,
+        route_reason=run.route_reason,
+        route_confidence=run.route_confidence,
+        degraded_from=run.degraded_from,
+        steps=steps,
         created_at=task.created_at,
         started_at=run.started_at,
         finished_at=run.finished_at,
