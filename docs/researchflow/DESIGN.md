@@ -235,6 +235,8 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 | ReAct 工具 | `web_search`（上游 `quick_search`）与 `fetch_page`（上游 `scrape_urls` + `validate_url`），均为只读幂等 |
 | 持久化模式 | LangGraph `durability="sync"`：每个任务完成即落盘，避免进程被杀时丢失已完成子问题 |
 | 时间精度 | 所有 DateTime 列在 MySQL 上为 `DATETIME(6)`（迁移 0003）。MySQL 默认的秒级精度会截断时间戳并打乱同秒内步骤的排序 |
+| 排序规则 | MySQL 必须使用 `utf8mb4_0900_ai_ci`（compose 显式声明）。Checkpointer 的 SQL 把 `json_extract()` 的结果与字符列比较，而 JSON 函数固定返回该排序规则，其他值会触发错误 1267 |
+| 集成测试隔离 | 集成测试每次自建一次性数据库并删除，排序规则从 compose 文件解析，确保测试环境与部署环境一致 |
 
 **状态模型**：新建 `researchflow/orchestration/state.py:ResearchState`，不复用 `multi_agents/memory/research.py:ResearchState`——后者面向报告排版（title/headers/introduction），与编排语义不同，并存会违反"不维护两套同义模型"的规则。并行写入字段（`step_results`、`tool_results`、`source_urls`、`errors`、`tool_call_count`）均声明 reducer。
 

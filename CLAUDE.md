@@ -111,12 +111,16 @@ docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis
 & $PY -m alembic -c researchflow/persistence/alembic.ini upgrade head
 & $PY -m researchflow        # http://127.0.0.1:8000 ；上游 UI 与 /ws 仍在同一端口
 
-# 集成测试（需上面的 MySQL/Redis；DATABASE_URL 或 MYSQL_*、REDIS_URL 取自环境变量，不读 .env）
+# 集成测试（需上面的 MySQL/Redis；凭据取自环境变量，不读 .env）
 $env:RF_INTEGRATION = "1"
+$env:MYSQL_HOST = "127.0.0.1"; $env:MYSQL_PORT = "3306"; $env:MYSQL_USER = "researchflow"
+$env:MYSQL_PASSWORD = "<.env 中的值>"; $env:MYSQL_ROOT_PASSWORD = "<.env 中的值>"
+$env:REDIS_URL = "redis://127.0.0.1:6379/1"
+Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue   # 否则会覆盖测试自建的库
 & $PY -m pytest tests/researchflow/integration -q -p no:cacheprovider -o addopts=""
 ```
 
-注意：集成测试会对目标库执行迁移回滚再升级，不要指向有数据的库；可用独立 compose 项目（`docker compose -p researchflow-it ...`，结束后 `down -v`）。
+集成测试每次自建一个一次性数据库（`researchflow_it_<随机>`）并在结束后删除，**排序规则直接读 `docker-compose.researchflow.yml` 的 `--collation-server`**，保证与部署库一致——手工建库导致配置漂移，曾使集成测试全绿而生产报 MySQL 1267。因此需要 `MYSQL_ROOT_PASSWORD` 建库授权；不会碰 `researchflow` 主库。
 
 ## 开发环境
 

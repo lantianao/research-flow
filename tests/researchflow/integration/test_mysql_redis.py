@@ -1,8 +1,16 @@
 """End-to-end against real MySQL + Redis (docker-compose.researchflow.yml). Research itself is faked.
 
-Run: RF_INTEGRATION=1 with DATABASE_URL (or MYSQL_*) and REDIS_URL pointing at the compose services.
+Run: RF_INTEGRATION=1 with MYSQL_* and REDIS_URL pointing at the compose services;
+MYSQL_ROOT_PASSWORD is required because each run creates and drops its own database.
+
+The throwaway database is created with the **same collation as docker-compose declares**
+(parsed from the file, not hard-coded here). A hand-made test database once differed from
+the deployed one, so the integration suite passed while production failed with MySQL error
+1267 -- the checkpointer compares json_extract() output, which is always utf8mb4_0900_ai_ci.
 """
 import asyncio
+import os
+import re
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -11,6 +19,7 @@ import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -25,22 +34,82 @@ from tests.researchflow.conftest import API_KEY, AUTH, FakeAdapter, FakeLLM, Fak
 pytestmark = pytest.mark.integration
 
 ALEMBIC_INI = Path(__file__).parents[3] / "researchflow" / "persistence" / "alembic.ini"
+COMPOSE_FILE = Path(__file__).parents[3] / "docker-compose.researchflow.yml"
 
 
-def _settings() -> Settings:
+def compose_collation() -> str:
+    """The collation the deployed MySQL runs with, read from docker-compose."""
+    match = re.search(r"--collation-server=([A-Za-z0-9_]+)", COMPOSE_FILE.read_text(encoding="utf-8"))
+    assert match, f"no --collation-server in {COMPOSE_FILE.name}; the test database must match production"
+    return match.group(1)
+
+
+def _settings(database: str) -> Settings:
     # Environment only (no .env): unique APP_ENV isolates this run's stream keys.
     return Settings(
         _env_file=None,
         RF_API_KEY=API_KEY,
         APP_ENV=f"it-{uuid.uuid4().hex[:8]}",
+        DATABASE_URL="",  # force the URL to be built from MYSQL_* so the throwaway database wins
+        MYSQL_DATABASE=database,
         SSE_HEARTBEAT_SECONDS=0.5,
         SSE_POLL_SECONDS=0.05,
     )
 
 
+def _admin_url() -> str:
+    """Root connection used only to create and drop the throwaway database."""
+    password = os.environ.get("MYSQL_ROOT_PASSWORD")
+    if not password:
+        pytest.skip("integration tests need MYSQL_ROOT_PASSWORD to create their own database")
+    host = os.environ.get("MYSQL_HOST", "127.0.0.1")
+    port = os.environ.get("MYSQL_PORT", "3306")
+    from urllib.parse import quote_plus
+
+    return f"mysql+aiomysql://root:{quote_plus(password)}@{host}:{port}/mysql?charset=utf8mb4"
+
+
 @pytest.fixture
-async def harness() -> AsyncIterator[Harness]:
-    settings = _settings()
+async def database() -> AsyncIterator[str]:
+    """A fresh database per run, created exactly like the deployed one, dropped afterwards."""
+    name = f"researchflow_it_{uuid.uuid4().hex[:8]}"
+    user = os.environ.get("MYSQL_USER", "researchflow")
+    collation = compose_collation()
+    charset = collation.split("_")[0]
+    engine = create_async_engine(_admin_url(), poolclass=NullPool, isolation_level="AUTOCOMMIT")
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(text(f"CREATE DATABASE `{name}` CHARACTER SET {charset} COLLATE {collation}"))
+            await connection.execute(text(f"GRANT ALL ON `{name}`.* TO '{user}'@'%'"))
+            await connection.execute(text("FLUSH PRIVILEGES"))
+        yield name
+    finally:
+        async with engine.connect() as connection:
+            await connection.execute(text(f"DROP DATABASE IF EXISTS `{name}`"))
+        await engine.dispose()
+
+
+async def test_test_database_matches_the_deployed_collation(database: str) -> None:
+    """Guards the gap that let MySQL error 1267 reach production."""
+    engine = create_async_engine(_admin_url(), poolclass=NullPool)
+    try:
+        async with engine.connect() as connection:
+            actual = (
+                await connection.execute(
+                    text(
+                        "SELECT default_collation_name FROM information_schema.schemata WHERE schema_name = :name"
+                    ),
+                    {"name": database},
+                )
+            ).scalar_one()
+    finally:
+        await engine.dispose()
+    assert actual == compose_collation()
+
+
+@pytest.fixture
+async def harness(database: str) -> AsyncIterator[Harness]:
+    settings = _settings(database)
     config = Config(str(ALEMBIC_INI))
     config.attributes["url"] = settings.resolved_database_url()
     # Round-trip proves the migration is reversible on MySQL (SQLite does not enforce FK index rules).
