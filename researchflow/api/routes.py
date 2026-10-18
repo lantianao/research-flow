@@ -1,6 +1,6 @@
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, File, Header, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -8,14 +8,19 @@ from sqlalchemy.exc import SQLAlchemyError
 from researchflow.api.auth import require_api_key
 from researchflow.api.schemas import (
     CreateTaskRequest,
+    DocumentAcceptedResponse,
+    DocumentOut,
     ErrorInfo,
     ReportOut,
     StepOut,
     TaskCreatedResponse,
     TaskResponse,
 )
+from researchflow.errors import ErrorCode, RFError
 from researchflow.events.sse import task_event_stream
 from researchflow.persistence.models import AgentRun, RunStatus, Task
+from researchflow.retrieval.ingestion import Upload
+from researchflow.services.documents import DocumentService
 from researchflow.services.tasks import TaskService
 
 api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_api_key)])
@@ -73,6 +78,7 @@ async def get_task(task_id: str, request: Request, user_id: UserId) -> TaskRespo
         query=task.query,
         report_type=task.report_type,
         report_source=task.report_source,
+        sources=[part for part in (task.sources or "web").split(",") if part],
         workflow_type=run.workflow_type,
         route_reason=run.route_reason,
         route_confidence=run.route_confidence,
@@ -112,6 +118,61 @@ async def task_events(
     return StreamingResponse(
         stream, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     )
+
+
+def _documents(request: Request) -> DocumentService:
+    service = getattr(request.app.state, "documents", None)
+    if service is None:
+        raise RFError(503, ErrorCode.SERVICE_UNAVAILABLE, "Document indexing is not configured (set QDRANT_URL)")
+    return service
+
+
+def _document_out(document: Any, version: Any | None) -> DocumentOut:
+    return DocumentOut(
+        document_id=document.id,
+        filename=document.filename,
+        media_type=document.media_type,
+        status=document.status,
+        version_id=version.id if version else None,
+        version=version.version if version else None,
+        index_status=version.index_status if version else None,
+        chunk_count=version.chunk_count if version else None,
+        error=version.error_message if version else None,
+        created_at=document.created_at,
+    )
+
+
+@api_router.post("/documents", status_code=202, response_model=DocumentAcceptedResponse)
+async def upload_document(
+    request: Request, user_id: UserId, file: Annotated[UploadFile, File()]
+) -> DocumentAcceptedResponse:
+    service = _documents(request)
+    upload = Upload(filename=file.filename or "upload", media_type=file.content_type or "application/octet-stream", data=await file.read())
+    document_id, version_id, duplicate = await service.submit(upload, user_id)
+    return DocumentAcceptedResponse(
+        document_id=document_id, version_id=version_id, status="indexed" if duplicate else "indexing", duplicate=duplicate
+    )
+
+
+@api_router.get("/documents", response_model=list[DocumentOut])
+async def list_documents(request: Request, user_id: UserId) -> list[DocumentOut]:
+    repo = _documents(request).documents
+    return [_document_out(document, None) for document in await repo.list_documents(user_id)]
+
+
+@api_router.get("/documents/{document_id}", response_model=DocumentOut)
+async def get_document(document_id: str, request: Request, user_id: UserId) -> DocumentOut:
+    row = await _documents(request).documents.get(document_id, user_id)
+    if row is None:
+        raise RFError(404, ErrorCode.DOCUMENT_NOT_FOUND, "Document not found")
+    return _document_out(*row)
+
+
+@api_router.delete("/documents/{document_id}", status_code=204)
+async def delete_document(document_id: str, request: Request, user_id: UserId) -> Response:
+    if not await _documents(request).delete(document_id, user_id):
+        raise RFError(404, ErrorCode.DOCUMENT_NOT_FOUND, "Document not found")
+    return Response(status_code=204)
 
 
 @health_router.get("/live")

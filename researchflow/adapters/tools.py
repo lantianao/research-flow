@@ -30,8 +30,35 @@ class ToolBox(Protocol):
 
     async def fetch_page(self, url: str) -> ToolOutcome: ...
 
+    async def local_search(self, query: str) -> ToolOutcome: ...
+
 
 class UpstreamToolBox:
+    def __init__(self, retrieval: Any | None = None, user_id: str = "") -> None:
+        """`retrieval` is a RetrievalService; without it local_search is unavailable."""
+        self._retrieval = retrieval
+        self._user_id = user_id
+
+    async def local_search(self, query: str) -> ToolOutcome:
+        if self._retrieval is None:
+            return ToolOutcome(
+                status="rejected", content="No knowledge base is configured.", error_code="LOCAL_SEARCH_UNAVAILABLE"
+            )
+        try:
+            evidence = await self._retrieval.search(query, self._user_id)
+        except Exception as exc:
+            logger.warning("local_search failed", exc_info=True)
+            return ToolOutcome(status="failed", content=f"{type(exc).__name__}: {exc}"[:200], error_code="TOOL_FAILED")
+        if not evidence:
+            return ToolOutcome(status="succeeded", content="No matching passages in the knowledge base.")
+        blocks, sources = [], []
+        for index, item in enumerate(evidence, 1):
+            label = item.heading_path or item.title or item.document_id
+            page = f", p.{item.page}" if item.page else ""
+            blocks.append(f"[{index}] {label}{page}\n{item.text[:MAX_SNIPPET_CHARS]}")
+            sources.append(item.source or item.document_id)
+        return ToolOutcome(status="succeeded", content="\n\n".join(blocks), source_urls=sources)
+
     async def web_search(self, query: str) -> ToolOutcome:
         from gpt_researcher import GPTResearcher  # noqa: PLC0415
 
@@ -91,5 +118,9 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
     "fetch_page": {
         "description": "Fetch the readable text of one URL found via web_search. Public URLs only.",
         "arguments": {"url": "str"},
+    },
+    "local_search": {
+        "description": "Search the user's uploaded documents (hybrid dense + BM25 retrieval).",
+        "arguments": {"query": "str"},
     },
 }

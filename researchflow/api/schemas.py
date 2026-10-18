@@ -13,6 +13,8 @@ class CreateTaskRequest(BaseModel):
     report_source: Literal["web"] = "web"
     # "auto" lets the router choose; an explicit workflow that is disabled returns 422.
     workflow_type: Literal["auto", "react", "plan_execute"] = "auto"
+    # Knowledge sources: the web, the user's indexed documents, or both (Phase 3).
+    sources: list[Literal["web", "local"]] = Field(default_factory=lambda: ["web"], min_length=1)
 
 
 class TaskCreatedResponse(BaseModel):
@@ -33,6 +35,26 @@ class ReportOut(BaseModel):
     source_urls: list[str]
 
 
+class DocumentOut(BaseModel):
+    document_id: str
+    filename: str
+    media_type: str
+    status: str
+    version_id: str | None = None
+    version: int | None = None
+    index_status: str | None = None
+    chunk_count: int | None = None
+    error: str | None = None
+    created_at: datetime
+
+
+class DocumentAcceptedResponse(BaseModel):
+    document_id: str
+    version_id: str
+    status: str
+    duplicate: bool = False
+
+
 class StepOut(BaseModel):
     step_key: str
     node: str
@@ -50,6 +72,7 @@ class TaskResponse(BaseModel):
     query: str
     report_type: str
     report_source: str
+    sources: list[str]
     workflow_type: str
     route_reason: str | None
     route_confidence: float | None

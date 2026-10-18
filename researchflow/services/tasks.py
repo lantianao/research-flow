@@ -72,6 +72,7 @@ class TaskService:
             query=request.query,
             report_type=request.report_type,
             report_source=request.report_source,
+            sources=",".join(request.sources),
             idempotency_key=idempotency_key,
             request_hash=digest if idempotency_key else None,
             created_at=now,
@@ -98,10 +99,11 @@ class TaskService:
         return task, run
 
     def _submit(self, task: Task, run: AgentRun, resume: bool = False) -> None:
+        sources = tuple(part for part in (task.sources or "web").split(",") if part)
         self._runner.submit(
             run.id,
             lambda: self._execute(
-                task.id, run.id, task.user_id, task.query, run.workflow_type, resume=resume
+                task.id, run.id, task.user_id, task.query, run.workflow_type, sources, resume=resume
             ),
         )
 
@@ -136,7 +138,15 @@ class TaskService:
         return await self.get(task_id, user_id)
 
     async def _execute(
-        self, task_id: str, run_id: str, user_id: str, query: str, workflow_type: str, *, resume: bool = False
+        self,
+        task_id: str,
+        run_id: str,
+        user_id: str,
+        query: str,
+        workflow_type: str,
+        sources: tuple[str, ...] = ("web",),
+        *,
+        resume: bool = False,
     ) -> None:
         if not resume and not await self._repo.mark_running(run_id, self._clock()):
             return
@@ -150,7 +160,13 @@ class TaskService:
             async with asyncio.timeout(self._settings.max_run_seconds):
                 if resume:
                     result = await self._orchestrator.resume(
-                        run_id=run_id, emit=emit, workflow=workflow_type, query=query, task_id=task_id, user_id=user_id
+                        run_id=run_id,
+                        emit=emit,
+                        workflow=workflow_type,
+                        query=query,
+                        task_id=task_id,
+                        user_id=user_id,
+                        sources=sources,
                     )
                 else:
                     result = await self._orchestrator.run(
@@ -160,6 +176,7 @@ class TaskService:
                         query=query,
                         requested_workflow=workflow_type,
                         emit=emit,
+                        sources=sources,
                     )
         except asyncio.CancelledError:
             if self._shutting_down:

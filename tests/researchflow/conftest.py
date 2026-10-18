@@ -24,6 +24,7 @@ from researchflow.api.app import create_app
 from researchflow.config import Settings
 from researchflow.orchestration.orchestrator import Orchestrator
 from researchflow.persistence.db import create_session_factory
+from researchflow.persistence.documents import DocumentRepository
 from researchflow.persistence.models import Base
 from researchflow.persistence.repository import TaskRepository
 
@@ -68,8 +69,17 @@ class FakeAdapter:
         await emit("report.delta", {"delta": "# Report\n"})
         return ResearchResult(report_markdown=f"# Report\n\n{request.query}", source_urls=["https://b.example", "https://a.example"], cost_usd=0.01)
 
-    async def research_subquery(self, question: str, parent_query: str, emit: EmitEvent) -> ResearchResult:
-        return await self.run(ResearchRequest(query=question, report_type="subtopic_report", report_source="web"), emit)
+    async def research_subquery(
+        self,
+        question: str,
+        parent_query: str,
+        emit: EmitEvent,
+        sources: tuple[str, ...] = ("web",),
+        user_id: str = "",
+    ) -> ResearchResult:
+        return await self.run(
+            ResearchRequest(query=question, report_type="subtopic_report", report_source="web", sources=tuple(sources)), emit
+        )
 
 
 @dataclass
@@ -111,6 +121,9 @@ class FakeToolBox:
     page_result: ToolOutcome = field(
         default_factory=lambda: ToolOutcome(status="succeeded", content="page text", source_urls=["https://a.example"])
     )
+    local_result: ToolOutcome = field(
+        default_factory=lambda: ToolOutcome(status="succeeded", content="[1] notes.md\nlocal passage", source_urls=["notes.md"])
+    )
     calls: list[tuple[str, str]] = field(default_factory=list)
 
     async def web_search(self, query: str) -> ToolOutcome:
@@ -120,6 +133,10 @@ class FakeToolBox:
     async def fetch_page(self, url: str) -> ToolOutcome:
         self.calls.append(("fetch_page", url))
         return self.page_result
+
+    async def local_search(self, query: str) -> ToolOutcome:
+        self.calls.append(("local_search", query))
+        return self.local_result
 
 
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
@@ -144,12 +161,21 @@ class Harness:
     app: Any
     llm: Any = None
     orchestrator: Any = None
+    index: Any = None  # the in-memory Qdrant stand-in, when the RAG stack is wired
 
     # The default query hits the "comparison" routing rule, i.e. Plan-and-Execute.
-    async def create(self, query: str = "compare mvp-0 and phase 2", workflow_type: str | None = None, **headers: str) -> dict[str, Any]:
+    async def create(
+        self,
+        query: str = "compare mvp-0 and phase 2",
+        workflow_type: str | None = None,
+        sources: list[str] | None = None,
+        **headers: str,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {"query": query}
         if workflow_type:
             body["workflow_type"] = workflow_type
+        if sources:
+            body["sources"] = sources
         response = await self.client.post("/api/v1/tasks", json=body, headers={**AUTH, **headers})
         assert response.status_code == 202, response.text
         return response.json()
@@ -159,6 +185,15 @@ class Harness:
             while True:
                 body = (await self.client.get(f"/api/v1/tasks/{task_id}", headers=AUTH)).json()
                 if body["status"] in statuses:
+                    return body
+                await asyncio.sleep(0.02)
+
+    async def wait_document(self, document_id: str, *statuses: str, timeout: float = 5) -> dict[str, Any]:
+        async with asyncio.timeout(timeout):
+            while True:
+                response = await self.client.get(f"/api/v1/documents/{document_id}", headers=AUTH)
+                body = response.json()
+                if body.get("status") in statuses or body.get("index_status") in statuses:
                     return body
                 await asyncio.sleep(0.02)
 
@@ -206,6 +241,8 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
         llm: FakeLLM | None = None,
         tools: FakeToolBox | None = None,
         checkpoint_saver: Any = None,
+        research_subquery: Any = None,
+        build_rag: Callable[..., tuple[Any, Any]] | None = None,
         **setting_overrides: Any,
     ) -> AsyncIterator[Harness]:
         settings = make_settings(tmp_path, **setting_overrides)
@@ -217,30 +254,83 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
         fake_redis = redis if redis is not None else FakeAsyncRedis(decode_responses=True)
         adapter = adapter or FakeAdapter()
         llm = llm if llm is not None else FakeLLM()
-        orchestrator = Orchestrator(
-            settings=settings,
-            repo=TaskRepository(session_factory),
-            llm=llm,
-            tools=tools or FakeToolBox(),
-            research_subquery=adapter.research_subquery,
-            checkpointer=checkpoint_saver,
-        )
+        # The app builds the RAG stack (fake index in tests) and shares its runner,
+        # so the orchestrator sees the same retrieval service the API does.
+        captured: dict[str, Any] = {}
+
+        def capture(settings_: Settings, sessions_: Any, publisher_: Any, runner_: Any) -> tuple[Any, Any]:
+            captured["pair"] = build_rag(settings_, sessions_, publisher_, runner_)
+            return captured["pair"]
+
+        orchestrator_factory = None if build_rag else FakeToolBox()
         app = create_app(
             settings,
-            orchestrator=orchestrator,
+            orchestrator=None,
             checkpoint_saver=checkpoint_saver,
             redis=fake_redis,
             session_factory=session_factory,
+            build_rag=capture if build_rag else None,
             mount_upstream=mount_upstream,
+            orchestrator_factory=lambda retrieval: Orchestrator(
+                settings=settings,
+                repo=TaskRepository(session_factory),
+                llm=llm,
+                tools=tools if tools is not None else orchestrator_factory,
+                research_subquery=research_subquery or adapter.research_subquery,
+                checkpointer=checkpoint_saver,
+                retrieval=retrieval,
+            ),
         )
         try:
             async with app.router.lifespan_context(app):
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://rf.test") as client:
                     yield Harness(
-                        client=client, adapter=adapter, settings=settings, redis=fake_redis, app=app, llm=llm, orchestrator=orchestrator
+                        client=client,
+                        adapter=adapter,
+                        settings=settings,
+                        redis=fake_redis,
+                        app=app,
+                        llm=llm,
+                        orchestrator=app.state.service._orchestrator,
                     )
         finally:
             await engine.dispose()
+
+    return factory
+
+
+@pytest.fixture
+def rag_harness_factory(harness_factory: Callable[..., Any], monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
+    """harness_factory plus a working Hybrid RAG stack over the in-memory index.
+
+    Real ingestion/retrieval code runs; only Qdrant and the embedding provider are faked,
+    so these tests stay offline and free.
+    """
+    from researchflow.retrieval.ingestion import IngestionService
+    from researchflow.retrieval.rerank import NoopReranker
+    from researchflow.retrieval.service import RetrievalService
+    from researchflow.services.documents import DocumentService
+    from tests.researchflow.unit.fakes_rag import FakeEmbedder, FakeIndex, fake_scope_filter
+
+    monkeypatch.setattr("researchflow.retrieval.service.scope_filter", fake_scope_filter)
+
+    @asynccontextmanager
+    async def factory(**kwargs: Any) -> AsyncIterator[Harness]:
+        index, embedder = FakeIndex(), FakeEmbedder()
+
+        def build(settings: Settings, session_factory: Any, publisher: Any, runner: Any) -> tuple[Any, Any]:
+            documents_repo = DocumentRepository(session_factory)
+            retrieval = RetrievalService(
+                settings=settings, documents=documents_repo, index=index, embedder=embedder, reranker=NoopReranker()
+            )
+            ingestion = IngestionService(settings=settings, documents=documents_repo, index=index, embedder=embedder)
+            return retrieval, DocumentService(
+                ingestion=ingestion, documents=documents_repo, publisher=publisher, runner=runner
+            )
+
+        async with harness_factory(build_rag=build, **kwargs) as harness:
+            harness.index = index
+            yield harness
 
     return factory

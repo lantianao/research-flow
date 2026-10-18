@@ -21,11 +21,11 @@ class BlockingAdapter(FakeAdapter):
         self.block = asyncio.Event()
         self.blocking = False
 
-    async def research_subquery(self, question, parent_query, emit):
+    async def research_subquery(self, question, parent_query, emit, *args, **kwargs):
         self.questions.append(question)
         if question == "second part" and self.blocking:
             await self.block.wait()
-        return await super().research_subquery(question, parent_query, emit)
+        return await super().research_subquery(question, parent_query, emit, *args, **kwargs)
 
 
 async def _mark_running(settings: Settings, run_id: str) -> None:

@@ -13,8 +13,7 @@ class EncodedBlob:
     data: bytes
 
 
-def encode_text(text: str) -> EncodedBlob:
-    raw = text.encode("utf-8")
+def encode_bytes(raw: bytes) -> EncodedBlob:
     return EncodedBlob(
         compression=COMPRESSION_ZLIB,
         original_size=len(raw),
@@ -23,10 +22,18 @@ def encode_text(text: str) -> EncodedBlob:
     )
 
 
-def decode_text(compression: str, data: bytes, sha256: str) -> str:
+def decode_bytes(compression: str, data: bytes, sha256: str) -> bytes:
     if compression != COMPRESSION_ZLIB:
         raise ValueError(f"Unsupported compression: {compression}")
     raw = zlib.decompress(data)
     if hashlib.sha256(raw).hexdigest() != sha256:
         raise ValueError("Blob checksum mismatch")
-    return raw.decode("utf-8")
+    return raw
+
+
+def encode_text(text: str) -> EncodedBlob:
+    return encode_bytes(text.encode("utf-8"))
+
+
+def decode_text(compression: str, data: bytes, sha256: str) -> str:
+    return decode_bytes(compression, data, sha256).decode("utf-8")

@@ -11,23 +11,35 @@ from typing import Any
 from langgraph.graph import END, StateGraph
 from langgraph.runtime import Runtime
 
+from researchflow.adapters.tools import TOOL_SPECS
 from researchflow.orchestration.context import RunContext
 from researchflow.orchestration.state import ResearchState, ToolResult
 
 logger = logging.getLogger(__name__)
 
+_TOOL_LINES = "\n".join(
+    "- {name}({args}): {description}".format(
+        name=name,
+        args=", ".join(f"{arg}: {kind}" for arg, kind in spec["arguments"].items()),
+        description=spec["description"],
+    )
+    for name, spec in TOOL_SPECS.items()
+)
+
+# str.replace, not str.format/f-string: the prompt contains JSON braces.
 SYSTEM_PROMPT = """You are a research agent. Answer the user's question using the tools.
 
 Tools:
-- web_search(query: string): search the web, returns snippets with URLs
-- fetch_page(url: string): read one public URL found via web_search
+TOOL_LIST
 
 Reply with JSON only, no prose:
 {"action": "tool", "tool": "web_search", "arguments": {"query": "..."}, "thought": "why"}
 or
 {"action": "final", "answer": "markdown answer with [n] citations", "sources": ["https://..."]}
 
-Prefer finishing early. Use at most a couple of tool calls for simple questions."""
+Prefer finishing early. Use at most a couple of tool calls for simple questions.""".replace(
+    "TOOL_LIST", _TOOL_LINES
+)
 
 
 def _observation_block(results: list[ToolResult]) -> str:

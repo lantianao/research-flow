@@ -1,7 +1,7 @@
 """ResearchFlow ASGI entry point: `uvicorn researchflow.api.app:app` (ADR-010)."""
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
@@ -27,6 +27,9 @@ from researchflow.services.tasks import TaskService
 
 logger = logging.getLogger(__name__)
 
+# Known output sizes; anything else is probed on first use via ensure_collection.
+EMBEDDING_DIMS = {"text-embedding-3-small": 1536, "text-embedding-3-large": 3072}
+
 
 def _error(request: Request, status_code: int, code: str, message: str) -> JSONResponse:
     request_id = request.headers.get("X-Request-ID") or new_id("req")
@@ -37,13 +40,55 @@ def _error(request: Request, status_code: int, code: str, message: str) -> JSONR
     )
 
 
+def _build_rag(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    publisher: EventPublisher,
+    runner: Any,
+    stack: AsyncExitStack,
+    client: Any | None,
+) -> tuple[Any, Any]:
+    """Wire Qdrant + embeddings + reranker into retrieval and ingestion services."""
+    from qdrant_client import AsyncQdrantClient  # noqa: PLC0415 - optional dependency
+
+    from researchflow.adapters.llm import UpstreamStructuredLLM  # noqa: PLC0415
+    from researchflow.persistence.documents import DocumentRepository  # noqa: PLC0415
+    from researchflow.retrieval.embeddings import UpstreamEmbedder  # noqa: PLC0415
+    from researchflow.retrieval.ingestion import IngestionService  # noqa: PLC0415
+    from researchflow.retrieval.qdrant_index import QdrantIndex, collection_name  # noqa: PLC0415
+    from researchflow.retrieval.rerank import build_reranker  # noqa: PLC0415
+    from researchflow.retrieval.service import RetrievalService  # noqa: PLC0415
+    from researchflow.services.documents import DocumentService  # noqa: PLC0415
+
+    qdrant_client = client or AsyncQdrantClient(url=settings.qdrant_url)
+    if client is None:
+        stack.push_async_callback(qdrant_client.close)
+
+    embedder = UpstreamEmbedder(settings)
+    documents = DocumentRepository(sessions)
+    # Collection names carry the model and dimension, so switching models builds a new index.
+    index = QdrantIndex(qdrant_client, collection_name(settings, embedder.model, EMBEDDING_DIMS.get(embedder.model, 1536)))
+    retrieval = RetrievalService(
+        settings=settings,
+        documents=documents,
+        index=index,
+        embedder=embedder,
+        reranker=build_reranker(settings.reranker, UpstreamStructuredLLM()),
+    )
+    ingestion = IngestionService(settings=settings, documents=documents, index=index, embedder=embedder)
+    return retrieval, DocumentService(ingestion=ingestion, documents=documents, publisher=publisher, runner=runner)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     orchestrator: Orchestrator | None = None,
+    orchestrator_factory: Callable[[Any], Orchestrator] | None = None,
     checkpoint_saver: BaseCheckpointSaver | None = None,
     redis: Redis | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
+    build_rag: Callable[..., tuple[Any, Any]] | None = None,
+    qdrant: Any | None = None,
     mount_upstream: bool = True,
 ) -> FastAPI:
     """Build the app. Tests inject fakes; production creates real clients from settings."""
@@ -70,12 +115,30 @@ def create_app(
             repo = TaskRepository(sessions)
             publisher = EventPublisher(redis_client, settings)
             saver = await stack.enter_async_context(checkpointer(settings)) if checkpoint_saver is None else checkpoint_saver
-            run_orchestrator = orchestrator or Orchestrator(settings=settings, repo=repo, checkpointer=saver)
+            runner = InProcessTaskRunner(settings.max_concurrent_runs)
+
+            # Hybrid RAG (Phase 3). Tests inject `retrieval`; production builds it from
+            # settings. Ingestion shares the task runner, so there is no second runtime.
+            builder = build_rag
+            if builder is None and settings.qdrant_url:
+
+                def builder(settings_: Settings, sessions_: Any, publisher_: Any, runner_: Any) -> tuple[Any, Any]:
+                    return _build_rag(settings_, sessions_, publisher_, runner_, stack, qdrant)
+
+            retrieval_service, documents_service = (
+                builder(settings, sessions, publisher, runner) if builder is not None else (None, None)
+            )
+
+            run_orchestrator = (
+                orchestrator
+                or (orchestrator_factory(retrieval_service) if orchestrator_factory else None)
+                or Orchestrator(settings=settings, repo=repo, checkpointer=saver, retrieval=retrieval_service)
+            )
             service = TaskService(
                 settings=settings,
                 repo=repo,
                 publisher=publisher,
-                runner=InProcessTaskRunner(settings.max_concurrent_runs),
+                runner=runner,
                 orchestrator=run_orchestrator,
             )
             app.state.settings = settings
@@ -83,6 +146,8 @@ def create_app(
             app.state.redis = redis_client
             app.state.publisher = publisher
             app.state.service = service
+            app.state.retrieval = retrieval_service
+            app.state.documents = documents_service
 
             await service.recover_orphans()
             stack.push_async_callback(service.shutdown)

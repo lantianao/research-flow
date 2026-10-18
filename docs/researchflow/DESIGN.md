@@ -102,7 +102,8 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 | ADR-010 | ResearchFlow 入口挂载上游 FastAPI app，不修改上游 app | 已确认 |
 | ADR-011 | Docker Desktop 数据盘位于 `E:\docker`，不使用 C 盘 | 已确认 |
 | ADR-012 | MVP-0 技术细节与实现简化 | 已确认 |
-| ADR-013 | Phase 2 编排：子问题复用上游、社区 MySQL Checkpointer、默认恢复、ReAct 两工具 | 已确认 |
+| ADR-013 | Phase 2 编排：子问题复用上游、社区 MySQL Checkpointer、默认恢复、ReAct 工具集 | 已确认 |
+| ADR-014 | Phase 3 Hybrid RAG：OpenAI embedding、自实现 BM25 分词、可选 LLM 重排、Qdrant 索引 | 已确认 |
 
 ### ADR-001：Fork 路线
 
@@ -246,6 +247,31 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 - **恢复是 at-least-once**：进程在一个超步中途被杀时，该超步内已完成但未落盘的子问题可能重跑；已完成的超步（如 planner）不会重跑。因此工具与子问题研究必须保持只读幂等。
 - **Replanner 最多触发一次**，且仅在"全部子问题失败且无任何成功证据"时触发。
 - **全部子问题失败视为运行失败**（`RESEARCH_FAILED`），不返回空报告；部分失败则输出 partial 报告。
+
+### ADR-014：Phase 3 Hybrid RAG 决策
+
+**决策（2026-10-16 确认）**
+
+| 项 | 决定 |
+|---|---|
+| Embedding | `openai:text-embedding-3-small`（1536 维），复用上游 `gpt_researcher/memory/embeddings.py:Memory` 的 provider 体系 |
+| BM25 稀疏向量 | 自实现分词（latin 正则 + jieba）与 TF，IDF 由 Qdrant 的 `modifier=idf` 计算；`TOKENIZER_VERSION` 写入每个文档版本 |
+| Reranker | 默认 `none`（RRF 顺序）；`RERANKER=llm` 启用 LLM 批量打分，模型失败即降级为 RRF 顺序 |
+| 向量库 | Qdrant，compose 镜像与 `qdrant-client` 版本必须同步（客户端拒绝次版本差 >1） |
+| Collection 命名 | `rf_{env}_{model}_{dim}`：换模型或维度自然得到新索引，不污染旧数据 |
+| 接入方式 | 上游 `report_source="langchain_vectorstore"`（仅本地）或 `"hybrid"`（本地+Web），`vector_store` 传 `HybridVectorStore`；上游负责子查询、压缩与引用 |
+| ReAct 工具 | 增加 `local_search`，与 `web_search`、`fetch_page` 共用守卫与 `tool_calls` 审计（修订 ADR-013 的"两工具"表述） |
+| 文本解析 | txt/md/markdown 在进程内解码；pdf/docx/csv/html 走上游 loader |
+
+**偏离与限制**
+
+- **不走上游的 Markdown loader**：`UnstructuredMarkdownLoader` 会下载 NLTK 数据（断网即失败），且剥离 `#` 标记导致标题层级丢失。Markdown 与 txt 直接按 UTF-8 解码（非法字节以替换字符处理）。
+- **Embedding 维度**：`researchflow/api/app.py:EMBEDDING_DIMS` 目前只登记了 `text-embedding-3-small/large`；换用未登记模型时需补表或先探测维度。
+- **Chunk 正文存于 Qdrant payload**，MySQL 只存 chunk 元数据与整篇解析文本（`document_texts`），索引可从 MySQL 重建。
+- **删除是软删除**：`documents.status=deleted` 且 Qdrant 点位立即删除；`document_blobs`/`document_texts` 仍保留，便于审计与重建。
+- **检索缓存不在本阶段**（Phase 4）；每次检索都会实际调用 embedding 与 Qdrant。
+- **单用户**：所有检索按 `user_id` 过滤（已生效），但仍只有 `usr_default` 一个用户（ADR-005）。
+- **评测尚未进行**：Phase 3 的"混合优于 Dense-only"结论需要评测集，见下一阶段待办。
 
 ## 4. Fork 与上游同步策略
 
@@ -688,6 +714,8 @@ flowchart LR
 所有参数必须配置化，并通过离线 Eval 决定最终值，不能把上述建议视为固定最优值。
 
 分词要求：BM25 分词器通过 `BM25_TOKENIZER` 配置，至少支持英文与中文（jieba）；查询与索引必须使用同一分词器版本，分词器版本变化视为索引版本变化。
+
+Phase 3 实现状态：以上参数均已配置化并生效（默认 Dense 20、BM25 20、RRF k=60、Rerank 输入 30、最终 Top-8）；Reranker 默认关闭。各路 rank 与原始分数随 Evidence 一起返回，便于解释与评测。
 
 ### 12.3 Evidence Contract
 

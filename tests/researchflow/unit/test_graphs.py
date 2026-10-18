@@ -150,13 +150,13 @@ class ConcurrencyProbe(FakeAdapter):
         self.active = 0
         self.max_concurrent = 0
 
-    async def research_subquery(self, question, parent_query, emit):
+    async def research_subquery(self, question, parent_query, emit, *args, **kwargs):
         self.questions.append(question)
         self.active += 1
         self.max_concurrent = max(self.max_concurrent, self.active)
         try:
             await asyncio.sleep(0.05)
-            return await super().research_subquery(question, parent_query, emit)
+            return await super().research_subquery(question, parent_query, emit, *args, **kwargs)
         finally:
             self.active -= 1
 
@@ -166,10 +166,10 @@ class FailFirstAdapter(FakeAdapter):
         super().__init__()
         self._fail = fail_objectives
 
-    async def research_subquery(self, question, parent_query, emit):
+    async def research_subquery(self, question, parent_query, emit, *args, **kwargs):
         if question in self._fail:
             raise RuntimeError(f"no sources for {question}")
-        return await super().research_subquery(question, parent_query, emit)
+        return await super().research_subquery(question, parent_query, emit, *args, **kwargs)
 
 
 async def test_cost_includes_every_sub_question(harness_factory):

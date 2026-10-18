@@ -95,7 +95,9 @@ async def execute_step(state: dict[str, Any], runtime: Runtime) -> dict[str, Any
 
     async with ctx.step(step_def["step_id"], "execute_step") as step, ctx.parallel_slots:
         try:
-            result = await ctx.research_subquery(step_def["objective"], parent_query, ctx.emit)
+            result = await ctx.research_subquery(
+                step_def["objective"], parent_query, ctx.emit, ctx.sources, ctx.user_id
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:

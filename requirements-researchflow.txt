@@ -11,6 +11,10 @@ redis>=5.0.0
 # Orchestration (Phase 2): LangGraph checkpoints in MySQL (ADR-013)
 langgraph-checkpoint-mysql[aiomysql]>=3.0.0
 
+# Hybrid RAG (Phase 3): Qdrant index + Chinese/English tokenisation for BM25
+qdrant-client>=1.19.0,<1.20  # keep in step with the compose image: the client refuses a >1 minor gap
+jieba>=0.42.1
+
 # Tests
 aiosqlite>=0.20.0
 fakeredis>=2.26.0

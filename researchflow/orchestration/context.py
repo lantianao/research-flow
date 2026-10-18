@@ -34,13 +34,16 @@ def arguments_hash(arguments: dict[str, Any]) -> str:
 class RunContext:
     task_id: str
     run_id: str
+    user_id: str
     query: str
+    sources: tuple[str, ...]
     repo: TaskRepository
     emit: EmitEvent
     budget: Budget
     tools: ToolBox
     llm: StructuredLLM
-    research_subquery: Callable[[str, str, EmitEvent], Awaitable[Any]]
+    # (question, parent_query, emit, sources, user_id) -> ResearchResult
+    research_subquery: Callable[..., Awaitable[Any]]
     costs: CostTracker
     # Caps how many sub-questions actually run at once, independently of how many
     # the graph fans out (DESIGN §10.2).
@@ -81,6 +84,8 @@ class RunContext:
             try:
                 if tool == "web_search":
                     outcome = await self.tools.web_search(arguments["query"])
+                elif tool == "local_search":
+                    outcome = await self.tools.local_search(arguments["query"])
                 else:
                     outcome = await self.tools.fetch_page(arguments["url"])
             except Exception as exc:  # defensive: tools are expected to return, not raise

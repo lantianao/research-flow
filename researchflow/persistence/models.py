@@ -37,6 +37,7 @@ class Task(Base):
     query: Mapped[str] = mapped_column(Text)
     report_type: Mapped[str] = mapped_column(String(32))
     report_source: Mapped[str] = mapped_column(String(32))
+    sources: Mapped[str] = mapped_column(String(64), default="web")  # comma-separated: web,local
     idempotency_key: Mapped[str | None] = mapped_column(String(128))
     request_hash: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP_US, default=utcnow)
@@ -119,3 +120,84 @@ class ReportContent(Base):
     original_size: Mapped[int] = mapped_column(Integer)
     sha256: Mapped[str] = mapped_column(String(64))
     data: Mapped[bytes] = mapped_column(LargeBinary().with_variant(LONGBLOB(), "mysql"))
+
+
+class DocumentStatus(StrEnum):
+    INDEXING = "indexing"
+    ACTIVE = "active"
+    FAILED = "failed"
+    DELETED = "deleted"
+
+
+class Document(Base):
+    """A user file. `active_version_id` is the only source of truth for retrieval."""
+
+    __tablename__ = "documents"
+    __table_args__ = (UniqueConstraint("user_id", "content_hash", name="uq_documents_user_content"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    media_type: Mapped[str] = mapped_column(String(128))
+    content_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    active_version_id: Mapped[str | None] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP_US, default=utcnow)
+
+
+class DocumentVersion(Base):
+    """One indexing attempt. Parser/tokenizer/embedding versions make the index reproducible."""
+
+    __tablename__ = "document_versions"
+    __table_args__ = (UniqueConstraint("document_id", "version", name="uq_document_versions_doc_version"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    document_id: Mapped[str] = mapped_column(ForeignKey("documents.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    parser_version: Mapped[str] = mapped_column(String(32))
+    tokenizer_version: Mapped[str] = mapped_column(String(32))
+    embedding_model: Mapped[str] = mapped_column(String(64))
+    index_status: Mapped[str] = mapped_column(String(16), index=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP_US, default=utcnow)
+    activated_at: Mapped[datetime | None] = mapped_column(TIMESTAMP_US)
+
+
+class DocumentBlob(Base):
+    """The uploaded bytes, compressed (ADR-006)."""
+
+    __tablename__ = "document_blobs"
+
+    document_version_id: Mapped[str] = mapped_column(ForeignKey("document_versions.id"), primary_key=True)
+    compression: Mapped[str] = mapped_column(String(16))
+    original_size: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    data: Mapped[bytes] = mapped_column(LargeBinary().with_variant(LONGBLOB(), "mysql"))
+
+
+class DocumentText(Base):
+    """Parsed text, kept so the index can be rebuilt without re-parsing."""
+
+    __tablename__ = "document_texts"
+
+    document_version_id: Mapped[str] = mapped_column(ForeignKey("document_versions.id"), primary_key=True)
+    compression: Mapped[str] = mapped_column(String(16))
+    original_size: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    data: Mapped[bytes] = mapped_column(LargeBinary().with_variant(LONGBLOB(), "mysql"))
+
+
+class Chunk(Base):
+    """Chunk metadata; the text itself lives in the Qdrant payload."""
+
+    __tablename__ = "chunks"
+    __table_args__ = (UniqueConstraint("document_version_id", "ordinal", name="uq_chunks_version_ordinal"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    document_version_id: Mapped[str] = mapped_column(ForeignKey("document_versions.id"), index=True)
+    ordinal: Mapped[int] = mapped_column(Integer)
+    heading_path: Mapped[str | None] = mapped_column(String(512))
+    page: Mapped[int | None] = mapped_column(Integer)
+    char_count: Mapped[int] = mapped_column(Integer)
+    content_hash: Mapped[str] = mapped_column(String(64))

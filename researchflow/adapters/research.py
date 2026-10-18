@@ -10,6 +10,7 @@ class ResearchRequest:
     query: str
     report_type: str
     report_source: str
+    sources: tuple[str, ...] = ("web",)  # "web", "local" or both (Phase 3)
 
 
 @dataclass(frozen=True)

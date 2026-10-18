@@ -6,18 +6,18 @@
 
 ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一层 Agent Orchestration Runtime：LangGraph 自适应工作流、Hybrid RAG（Qdrant）、Redis 多层缓存与事件流、MySQL 持久化、MCP Skill Registry、FastAPI Task API + SSE。
 
-**当前状态：Phase 2（LangGraph 编排）代码已实现，未提交。** MVP-0 已提交（`77993e2b`）。Phase 2 新增：统一 `ResearchState`（带 reducer）、ReAct 与 Plan-and-Execute 两图、工作流路由（规则 + 分类器 + 降级）、`run_steps`/`tool_calls` 审计、MySQL Checkpointer 与重启续跑。实现决策与限制见 DESIGN ADR-013。
+**当前状态：Phase 3（Hybrid RAG）步骤 1–5 已实现，未提交。** MVP-0（`77993e2b`）与 Phase 2（`e7ee4199`、`f0a0a2ad`）已提交。Phase 3 新增：文档入库（解析/切分/版本/去重）、Qdrant Dense+BM25 双路检索 + RRF + 可选 LLM 重排、文档 API、`local_search` 工具、`sources=web|local` 接入两个工作流。决策与限制见 DESIGN ADR-014。
 
-单元测试 49 通过、集成测试在真实 MySQL/Redis 上通过（含 Checkpointer 与迁移 0001–0003 往返），上游回归 443 通过 / 16 个已知失败（基线内）。
+单元测试 76 通过（Phase 3 新增 27），集成测试 6 通过（真实 MySQL/Redis/Qdrant，含中文稀疏检索与迁移往返），上游回归 470 通过 / 16 个已知失败（基线内）。
 
-**未完成**：真实 LLM 冒烟（两个查询，约 0.2–0.4 美元，需用户同意）、Phase 2 统一提交。
+**未完成**：检索评测集与"混合优于 Dense-only"结论（Phase 3 验收核心）、真实文档冒烟、Phase 3 统一提交。
 
 ## 仓库布局速览
 
 - 上游代码（原样保留）：`gpt_researcher/`、`backend/`（FastAPI 入口 `backend/server/app.py`）、`multi_agents/`、`deep_agents/`、`skills/`、`mcp-server/`、`evals/`、`frontend/`、`tests/`。
 - 上游 `docs/` 是 Docusaurus 文档站点，不要在其中放 ResearchFlow 文档。
 - ResearchFlow 文档：`docs/researchflow/`（`DESIGN.md`、`UPSTREAM_BASELINE.md`、`UPSTREAM_CHANGES.md`、`UPSTREAM_README.md`）。
-- ResearchFlow 代码：`researchflow/`（`api/` 入口与路由、`services/tasks.py` 任务生命周期、`orchestration/` 状态/预算/路由/图/Checkpoint、`runtime/` Runner、`adapters/` 上游适配与工具、`events/` Redis Stream 与 SSE、`persistence/` 模型/仓储/迁移）、`tests/researchflow/`（`unit/`、`integration/`）、`docker-compose.researchflow.yml`、`requirements-researchflow.txt`。
+- ResearchFlow 代码：`researchflow/`（`api/` 入口与路由、`services/` 任务与文档生命周期、`orchestration/` 状态/预算/路由/图/Checkpoint、`retrieval/` 分词/稀疏/切分/索引/融合/重排/入库、`runtime/` Runner、`adapters/` 上游适配与工具、`events/` Redis Stream 与 SSE、`persistence/` 模型/仓储/迁移）、`tests/researchflow/`（`unit/`、`integration/`）、`docker-compose.researchflow.yml`、`requirements-researchflow.txt`。
 - 图节点通过 LangGraph `runtime.context["rf"]`（`orchestration/context.py:RunContext`）拿到仓储、事件、预算与工具；State 里只放可序列化数据。
 - 理解上游时可参考上游提供的 `.claude/SKILL.md` 与 `.claude/references/`；其中与本文件冲突的规则以本文件为准。
 
@@ -39,7 +39,8 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 | ADR-010 | 入口 `researchflow/api/app.py` 先注册 `/api/v1`、`/health`，再挂载上游 `backend.server.app:app`；不修改上游 app |
 | ADR-011 | Docker Desktop 数据盘位于 `E:\docker`；compose 只用命名卷 |
 | ADR-012 | MVP-0 技术细节（aiomysql、zlib、自实现 SSE、仅 127.0.0.1 等）与实现简化清单 |
-| ADR-013 | Phase 2：子问题走上游 `subtopic_report`、社区 AIOMySQLSaver、默认恢复（上限 1 次）、ReAct 两工具、`durability="sync"`；恢复为 at-least-once |
+| ADR-013 | Phase 2：子问题走上游 `subtopic_report`、社区 AIOMySQLSaver、默认恢复（上限 1 次）、`durability="sync"`；恢复为 at-least-once |
+| ADR-014 | Phase 3：OpenAI embedding、自实现 jieba+TF 稀疏向量（Qdrant 算 IDF）、默认不重排、txt/md 自行解码（上游 MD loader 要联网且丢标题） |
 
 ## 工作流程（必须遵守）
 
@@ -107,7 +108,7 @@ $env:GPTR_BLOCK_NETWORK = "1"
 & $PY -m pytest tests/researchflow -q -p no:cacheprovider -o addopts=""  # ResearchFlow 单元测试
 
 # 基础设施、迁移、启动（凭据在 .env）
-docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis
+docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis qdrant
 & $PY -m alembic -c researchflow/persistence/alembic.ini upgrade head
 & $PY -m researchflow        # http://127.0.0.1:8000 ；上游 UI 与 /ws 仍在同一端口
 
@@ -115,7 +116,7 @@ docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis
 $env:RF_INTEGRATION = "1"
 $env:MYSQL_HOST = "127.0.0.1"; $env:MYSQL_PORT = "3306"; $env:MYSQL_USER = "researchflow"
 $env:MYSQL_PASSWORD = "<.env 中的值>"; $env:MYSQL_ROOT_PASSWORD = "<.env 中的值>"
-$env:REDIS_URL = "redis://127.0.0.1:6379/1"
+$env:REDIS_URL = "redis://127.0.0.1:6379/1"; $env:QDRANT_URL = "http://127.0.0.1:6333"
 Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue   # 否则会覆盖测试自建的库
 & $PY -m pytest tests/researchflow/integration -q -p no:cacheprovider -o addopts=""
 ```
