@@ -11,7 +11,7 @@ from researchflow.persistence.models import Base
 from researchflow.retrieval.ingestion import IngestionService, Upload
 from researchflow.retrieval.rerank import NoopReranker, build_reranker
 from researchflow.retrieval.service import RetrievalService
-from tests.researchflow.conftest import FakeLLM, make_settings
+from tests.researchflow.conftest import FakeLLM, make_settings, make_engine
 from tests.researchflow.unit.fakes_rag import FakeEmbedder, FakeIndex, fake_scope_filter
 
 
@@ -20,7 +20,7 @@ async def rag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Ingestion + retrieval over SQLite and the in-memory index."""
     monkeypatch.setattr("researchflow.retrieval.service.scope_filter", fake_scope_filter)
     settings = make_settings(tmp_path, CHUNK_SIZE=200, CHUNK_OVERLAP=20, FINAL_CONTEXT_TOP_K=5, RERANK_TOP_K=10)
-    engine = create_async_engine(settings.resolved_database_url(), poolclass=NullPool)
+    engine = make_engine(settings)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     documents = DocumentRepository(create_session_factory(engine))

@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from researchflow.config import Settings
-from tests.researchflow.conftest import AUTH, FakeAdapter, FakeLLM
+from tests.researchflow.conftest import AUTH, FakeAdapter, FakeLLM, make_engine
 
 PLAN = {"sub_questions": [{"objective": "first part"}, {"objective": "second part"}]}
 
@@ -30,7 +30,7 @@ class BlockingAdapter(FakeAdapter):
 
 async def _mark_running(settings: Settings, run_id: str) -> None:
     """Simulate a killed process: the run row is left in `running`."""
-    engine = create_async_engine(settings.resolved_database_url(), poolclass=NullPool)
+    engine = make_engine(settings)
     async with engine.begin() as connection:
         await connection.execute(
             text("UPDATE agent_runs SET status='running', finished_at=NULL, error_code=NULL WHERE id=:id"),

@@ -175,6 +175,25 @@ async def delete_document(document_id: str, request: Request, user_id: UserId) -
     return Response(status_code=204)
 
 
+@api_router.get("/cache/stats")
+async def cache_stats(request: Request, user_id: UserId) -> dict[str, Any]:
+    """Cache hit/miss/bypass/error counters since process start (DESIGN §13.3)."""
+    cache = getattr(request.app.state, "cache", None)
+    if cache is None:
+        return {"enabled": False, "counters": {}, "hit_rates": {}}
+    settings = request.app.state.settings
+    return {
+        "enabled": True,
+        "caches": {
+            "llm": settings.llm_cache_enabled,
+            "tool": settings.tool_cache_enabled,
+            "retrieval": settings.retrieval_cache_enabled,
+        },
+        "counters": cache.metrics.snapshot(),
+        "hit_rates": {kind: cache.metrics.hit_rate(kind) for kind in ("llm", "tool", "retrieval")},
+    }
+
+
 @health_router.get("/live")
 async def live() -> dict[str, str]:
     return {"status": "ok"}

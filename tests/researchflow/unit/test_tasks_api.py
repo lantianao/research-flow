@@ -7,7 +7,7 @@ from researchflow.config import Settings
 from researchflow.persistence.db import create_session_factory
 from researchflow.persistence.models import AgentRun, RunStatus, Task
 from researchflow.persistence.repository import TaskRepository
-from tests.researchflow.conftest import AUTH, FakeAdapter
+from tests.researchflow.conftest import AUTH, FakeAdapter, make_engine
 
 
 async def test_requires_api_key(harness_factory):
@@ -131,7 +131,7 @@ async def test_run_timeout_fails_run(harness_factory):
 
 async def test_orphaned_runs_are_failed_on_startup(harness_factory):
     async def seed(settings: Settings) -> None:
-        engine = create_async_engine(settings.resolved_database_url(), poolclass=NullPool)
+        engine = make_engine(settings)
         repo = TaskRepository(create_session_factory(engine))
         await repo.create(
             Task(id="tsk_old", user_id="usr_default", query="q", report_type="research_report", report_source="web"),

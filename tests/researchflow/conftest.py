@@ -223,9 +223,22 @@ def parse_sse(text: str) -> list[dict[str, Any]]:
     return events
 
 
+def make_engine(settings: Settings):
+    """SQLite engine for tests, tolerant of the concurrent writes a run produces.
+
+    Graph nodes, audit rows and events are written from several tasks at once; plain
+    SQLite rejects that with "database is locked" (MySQL in production does not care).
+    WAL plus a busy timeout makes the writes queue instead of failing.
+    """
+    return create_async_engine(
+        settings.resolved_database_url(), poolclass=NullPool, connect_args={"timeout": 30}
+    )
+
+
 async def create_schema(settings: Settings) -> None:
-    engine = create_async_engine(settings.resolved_database_url(), poolclass=NullPool)
+    engine = make_engine(settings)
     async with engine.begin() as connection:
+        await connection.exec_driver_sql("PRAGMA journal_mode=WAL")  # file-level: applies to later connections too
         await connection.run_sync(Base.metadata.create_all)
     await engine.dispose()
 
@@ -249,7 +262,7 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
         await create_schema(settings)
         if before_start is not None:
             await before_start(settings)
-        engine = create_async_engine(settings.resolved_database_url(), poolclass=NullPool)
+        engine = make_engine(settings)
         session_factory = create_session_factory(engine)
         fake_redis = redis if redis is not None else FakeAsyncRedis(decode_responses=True)
         adapter = adapter or FakeAdapter()

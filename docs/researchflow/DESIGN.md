@@ -104,6 +104,7 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 | ADR-012 | MVP-0 技术细节与实现简化 | 已确认 |
 | ADR-013 | Phase 2 编排：子问题复用上游、社区 MySQL Checkpointer、默认恢复、ReAct 工具集 | 已确认 |
 | ADR-014 | Phase 3 Hybrid RAG：OpenAI embedding、自实现 BM25 分词、可选 LLM 重排、Qdrant 索引 | 已确认 |
+| ADR-015 | Phase 4 缓存：三类 Cache 共用 Store、版本化 Key、single-flight、无显式失效 | 已确认 |
 
 ### ADR-001：Fork 路线
 
@@ -272,6 +273,29 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 - **检索缓存不在本阶段**（Phase 4）；每次检索都会实际调用 embedding 与 Qdrant。
 - **单用户**：所有检索按 `user_id` 过滤（已生效），但仍只有 `usr_default` 一个用户（ADR-005）。
 - **评测尚未进行**：Phase 3 的"混合优于 Dense-only"结论需要评测集，见下一阶段待办。
+
+### ADR-015：Phase 4 缓存决策
+
+**决策（2026-10-18 确认）**
+
+| 项 | 决定 |
+|---|---|
+| 缓存层次 | Exact LLM Cache、Tool Cache、Retrieval Cache 三类，共用一个 `CacheStore`（同一 Redis 连接与同一套指标） |
+| Key | `rf:{env}:{type}:{version}:{sha256(canonical_json)}`；canonical JSON 按键排序，只含影响结果的字段，**不含完整 Prompt、文档正文或凭据** |
+| TTL | LLM 1 h、Tool 10 min、Retrieval 15 min，均带 ±10% 抖动；空结果/失败用 60 s 短 TTL 防穿透 |
+| 防击穿 | Redis `SET NX` 短锁实现 single-flight，未抢到锁者最多等 5 s 复用结果，超时则自行计算 |
+| 失效 | 不做显式清理：Retrieval Key 含 active 版本 id 与全部检索参数，文档重建索引或参数变更自然换 Key |
+| 不缓存的内容 | 工具的 `failed`/`rejected` 结果（多为瞬时故障或守卫判定，必须重新评估并留审计）；Semantic Cache 不在本阶段 |
+| 降级 | Redis 读写失败一律记 `error` 指标并直连下游，业务不受影响 |
+| 可观测 | 进程内计数 hit/miss/bypass/error，`GET /api/v1/cache/stats` 返回计数与命中率 |
+
+**偏离与限制**
+
+- **Semantic Cache 未实现**（DESIGN §13.2 列为 MVP 后增强）：研究类回答的时效性要求高，近似命中风险大于收益。
+- **指标是进程内计数**，重启清零、多实例不聚合；接入 Prometheus 属于 Phase 6 可观测性范围。
+- **LLM Cache 的模型身份来自启动时的 `FAST_LLM` 环境变量**；运行中切换模型需重启才会换 Key。
+- **只缓存结构化（JSON）LLM 调用**，上游内部的报告撰写等调用不在本层（它们走上游自己的流程，缓存需侵入上游，违反 ADR-001）。
+- **Tool Cache 的 `local_search` 按 user 分键**，为多用户留好隔离；其余工具与用户无关。
 
 ## 4. Fork 与上游同步策略
 

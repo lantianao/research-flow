@@ -52,6 +52,16 @@ class Settings(BaseSettings):
     reranker: str = Field("none", alias="RERANKER")  # none | llm
     bm25_tokenizer: str = Field("jieba", alias="BM25_TOKENIZER")
     max_upload_bytes: int = Field(20 * 1024 * 1024, alias="MAX_UPLOAD_BYTES", ge=1024)
+
+    # Cache (Phase 4). Keys carry a version, so changing models/prompts/index versions
+    # produces new keys instead of stale hits.
+    llm_cache_enabled: bool = Field(True, alias="LLM_EXACT_CACHE_ENABLED")
+    tool_cache_enabled: bool = Field(True, alias="TOOL_CACHE_ENABLED")
+    retrieval_cache_enabled: bool = Field(True, alias="RETRIEVAL_CACHE_ENABLED")
+    llm_cache_ttl_seconds: int = Field(3600, alias="LLM_CACHE_TTL_SECONDS", ge=1)
+    tool_cache_ttl_seconds: int = Field(600, alias="TOOL_CACHE_TTL_SECONDS", ge=1)
+    retrieval_cache_ttl_seconds: int = Field(900, alias="RETRIEVAL_CACHE_TTL_SECONDS", ge=1)
+    cache_empty_ttl_seconds: int = Field(60, alias="CACHE_EMPTY_TTL_SECONDS", ge=1)
     idempotency_retention_hours: int = Field(24, alias="IDEMPOTENCY_RETENTION_HOURS", ge=1)
     sse_stream_retention_seconds: int = Field(86400, alias="SSE_STREAM_RETENTION_SECONDS", ge=60)
     sse_stream_maxlen: int = Field(10000, alias="SSE_STREAM_MAXLEN", ge=100)

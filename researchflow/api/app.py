@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from researchflow.api.routes import api_router, health_router
+from researchflow.cache.store import CacheStore
 from researchflow.config import Settings, get_settings
 from researchflow.errors import ErrorCode, RFError
 from researchflow.events.publisher import EventPublisher
@@ -47,6 +48,7 @@ def _build_rag(
     runner: Any,
     stack: AsyncExitStack,
     client: Any | None,
+    cache: Any | None = None,
 ) -> tuple[Any, Any]:
     """Wire Qdrant + embeddings + reranker into retrieval and ingestion services."""
     from qdrant_client import AsyncQdrantClient  # noqa: PLC0415 - optional dependency
@@ -75,6 +77,13 @@ def _build_rag(
         embedder=embedder,
         reranker=build_reranker(settings.reranker, UpstreamStructuredLLM()),
     )
+    if cache is not None:
+        from researchflow.cache.retrieval_cache import CachedRetrievalService  # noqa: PLC0415
+        from researchflow.retrieval.tokenize import TOKENIZER_VERSION  # noqa: PLC0415
+
+        retrieval = CachedRetrievalService(
+            retrieval, cache, settings, documents, TOKENIZER_VERSION, embedder.model
+        )
     ingestion = IngestionService(settings=settings, documents=documents, index=index, embedder=embedder)
     return retrieval, DocumentService(ingestion=ingestion, documents=documents, publisher=publisher, runner=runner)
 
@@ -116,6 +125,9 @@ def create_app(
             publisher = EventPublisher(redis_client, settings)
             saver = await stack.enter_async_context(checkpointer(settings)) if checkpoint_saver is None else checkpoint_saver
             runner = InProcessTaskRunner(settings.max_concurrent_runs)
+            # Phase 4: one store shared by the LLM, tool and retrieval caches, so hit
+            # rates are reported together. Redis failures degrade to direct calls.
+            cache_store = CacheStore(redis_client)
 
             # Hybrid RAG (Phase 3). Tests inject `retrieval`; production builds it from
             # settings. Ingestion shares the task runner, so there is no second runtime.
@@ -123,7 +135,7 @@ def create_app(
             if builder is None and settings.qdrant_url:
 
                 def builder(settings_: Settings, sessions_: Any, publisher_: Any, runner_: Any) -> tuple[Any, Any]:
-                    return _build_rag(settings_, sessions_, publisher_, runner_, stack, qdrant)
+                    return _build_rag(settings_, sessions_, publisher_, runner_, stack, qdrant, cache_store)
 
             retrieval_service, documents_service = (
                 builder(settings, sessions, publisher, runner) if builder is not None else (None, None)
@@ -132,7 +144,9 @@ def create_app(
             run_orchestrator = (
                 orchestrator
                 or (orchestrator_factory(retrieval_service) if orchestrator_factory else None)
-                or Orchestrator(settings=settings, repo=repo, checkpointer=saver, retrieval=retrieval_service)
+                or Orchestrator(
+                    settings=settings, repo=repo, checkpointer=saver, retrieval=retrieval_service, cache=cache_store
+                )
             )
             service = TaskService(
                 settings=settings,
@@ -148,6 +162,7 @@ def create_app(
             app.state.service = service
             app.state.retrieval = retrieval_service
             app.state.documents = documents_service
+            app.state.cache = cache_store
 
             await service.recover_orphans()
             stack.push_async_callback(service.shutdown)

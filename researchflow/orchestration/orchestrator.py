@@ -55,11 +55,13 @@ class Orchestrator:
         research_subquery: Any | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         retrieval: Any | None = None,
+        cache: Any | None = None,
     ) -> None:
         self._settings = settings
         self._repo = repo
         self._costs = CostTracker()
-        self._llm = llm or UpstreamStructuredLLM(cost_callback=self._costs)
+        self._cache = cache
+        self._llm = llm or self._cached_llm(UpstreamStructuredLLM(cost_callback=self._costs), settings)
         self._retrieval = retrieval
         self._tools = tools  # None: a per-run toolbox is built so local_search knows the user
         self._research_subquery = research_subquery or SubQuestionResearcher(retrieval=retrieval)
@@ -152,12 +154,28 @@ class Orchestrator:
             repo=self._repo,
             emit=emit,
             budget=Budget.from_settings(self._settings),
-            tools=self._tools or UpstreamToolBox(retrieval=self._retrieval, user_id=user_id),
+            tools=self._tools or self._cached_tools(UpstreamToolBox(retrieval=self._retrieval, user_id=user_id), user_id),
             llm=self._llm,
             research_subquery=self._research_subquery,
             costs=self._costs,
             parallel_slots=asyncio.Semaphore(self._settings.max_parallel_steps),
         )
+
+    def _cached_llm(self, llm: Any, settings: Settings) -> Any:
+        if self._cache is None:
+            return llm
+        import os  # noqa: PLC0415
+
+        from researchflow.cache.llm_cache import CachedStructuredLLM  # noqa: PLC0415
+
+        return CachedStructuredLLM(llm, self._cache, settings, model=os.environ.get("FAST_LLM", "unknown"))
+
+    def _cached_tools(self, tools: Any, user_id: str) -> Any:
+        if self._cache is None:
+            return tools
+        from researchflow.cache.tool_cache import CachedToolBox  # noqa: PLC0415
+
+        return CachedToolBox(tools, self._cache, self._settings, user_id=user_id)
 
     def _durability(self) -> dict[str, Any]:
         """Persist each task's writes as it finishes, so a kill mid-superstep does not
