@@ -12,6 +12,13 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 
 **未完成**：Phase 4 统一提交；下一阶段为 Phase 5 MCP Skill Registry。
 
+## 项目目标与取舍（ADR-016）
+
+- 目标：**可在简历上呈现、覆盖多个技术栈的 Agent 项目**；验收看**结构正确**（分层、接口隔离、可审计）与**结果正确**（自动化测试通过、端到端可跑通），**不追求指标最优**。
+- 取舍：优先"再覆盖一个技术栈"，而非"把已实现部分调到最优"。
+- 基准测量与质量评测（含"混合检索优于 Dense-only"）为**可选增强**，见 DESIGN 第 29 节；仅在主要功能完成后或用户要求时做。
+- 正确性要求不打折：错误码与降级、超时与取消、迁移可回滚、scope 隔离、审计记录、测试不调用付费 API。
+
 ## 仓库布局速览
 
 - 上游代码（原样保留）：`gpt_researcher/`、`backend/`（FastAPI 入口 `backend/server/app.py`）、`multi_agents/`、`deep_agents/`、`skills/`、`mcp-server/`、`evals/`、`frontend/`、`tests/`。
@@ -42,6 +49,7 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 | ADR-013 | Phase 2：子问题走上游 `subtopic_report`、社区 AIOMySQLSaver、默认恢复（上限 1 次）、`durability="sync"`；恢复为 at-least-once |
 | ADR-014 | Phase 3：OpenAI embedding、自实现 jieba+TF 稀疏向量（Qdrant 算 IDF）、默认不重排、txt/md 自行解码（上游 MD loader 要联网且丢标题） |
 | ADR-015 | Phase 4：三类缓存共用 `CacheStore`、Key 含版本与全部影响结果的字段、不缓存失败/拒绝的工具结果、无显式失效（Key 自然换） |
+| ADR-016 | 项目目标：简历导向、结构与结果正确；量化对比与基准为可选增强（DESIGN §29） |
 
 ## 工作流程（必须遵守）
 
@@ -130,4 +138,4 @@ Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue   # 否则会覆盖�
 - 基础设施（MySQL、Redis、Qdrant）使用 Docker Desktop，数据盘位于 `E:\docker`。
 - **禁止向 C 盘安装软件包、写缓存或数据**；新增工具若默认缓存到用户目录（如 tiktoken、HuggingFace），需通过环境变量指向 D/E 盘。
 - 终端命令可能在 PowerShell 或 Git Bash 中执行，注意语法差异；代码中路径处理使用 `pathlib`，保持跨平台。
-- 文件使用 LF 换行与 UTF-8 编码。
+- 文件使用 LF 换行与 UTF-8 编码。用 Python 脚本改文件时必须显式传 `newline=""`（或改用 Write/Edit、sed）：Windows 上 `pathlib.write_text` 会把换行转成 CRLF，曾因此把 CRLF 提交进仓库。`.gitattributes` 已对本项目路径强制 LF。

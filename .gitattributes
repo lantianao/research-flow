@@ -1,0 +1,9 @@
+# ResearchFlow files are LF-only (ADR-009). Scoped to our own paths so upstream
+# files keep whatever line endings upstream commits.
+CLAUDE.md text eol=lf
+.gitattributes text eol=lf
+/docs/researchflow/** text eol=lf
+/researchflow/** text eol=lf
+/tests/researchflow/** text eol=lf
+docker-compose.researchflow.yml text eol=lf
+requirements-researchflow.txt text eol=lf

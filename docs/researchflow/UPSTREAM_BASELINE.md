@@ -99,7 +99,7 @@ Tavily 搜索额度：ReAct 1 次；Plan-and-Execute 约 10–20 次（每个子
 - [x] 上游依赖安装方式与实际成功的安装命令
 - [x] 上游测试在 `GPTR_BLOCK_NETWORK=1` 下的通过/失败/跳过数量
 - [x] Web Research 运行结果与成本基线（见上节）
-- [ ] Local Research 与 MCP 示例的运行结果（Phase 3 / Phase 5 前补充）
+- [ ] Local Research 与 MCP 示例的运行结果 —— 按 ADR-016 转为可选（DESIGN §29），不作为任何阶段的完成标准
 
 ## 同步历史
 
