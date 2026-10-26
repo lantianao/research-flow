@@ -25,6 +25,7 @@ from sqlalchemy.pool import NullPool
 
 from researchflow.api.app import create_app
 from researchflow.config import Settings
+from researchflow.ids import utcnow
 from researchflow.orchestration.checkpoint import checkpointer
 from researchflow.orchestration.orchestrator import Orchestrator
 from researchflow.persistence.db import create_session_factory
@@ -181,3 +182,77 @@ async def test_full_flow_on_mysql_and_redis(harness: Harness) -> None:
     assert cancelled.status_code == 202
     final = await h.wait_status(to_cancel["task_id"], "succeeded", "cancelled")
     assert final["status"] in {"succeeded", "cancelled"}
+
+
+async def test_skills_table_round_trips_on_mysql(database: str) -> None:
+    """Migration 0005 plus the startup upsert, on the engine that actually runs it.
+
+    SQLite accepts a lot that MySQL does not (JSON columns, the composite unique key,
+    DATETIME(6)), so the schema and the idempotent upsert are checked here.
+    """
+    from sqlalchemy import select, update
+    from sqlalchemy.exc import IntegrityError
+
+    from researchflow.persistence.models import Skill
+    from researchflow.skills.stack import SkillStack
+    from tests.researchflow.unit.fakes_skills import FakeMCPProvider
+
+    settings = _settings(database)
+    config = Config(str(ALEMBIC_INI))
+    config.attributes["url"] = settings.resolved_database_url()
+    await asyncio.to_thread(command.upgrade, config, "head")
+
+    engine = create_async_engine(settings.resolved_database_url(), poolclass=NullPool)
+    sessions = create_session_factory(engine)
+    try:
+        async def sync() -> SkillStack:
+            stack = SkillStack(settings, mcp=FakeMCPProvider())  # no server, no token
+            await stack.sync_to_db(sessions)
+            return stack
+
+        await sync()
+        await sync()  # the upsert must not duplicate rows on every start
+
+        async with sessions() as session:
+            rows = {row.name: row for row in (await session.execute(select(Skill))).scalars()}
+        assert set(rows) == {"web_research", "local_knowledge", "github_research"}
+        assert rows["github_research"].manifest["allowed_tools"], "the JSON column survived the round trip"
+        assert all(row.enabled for row in rows.values())
+
+        # The composite unique key is real, not just declared in the model.
+        async with sessions() as session:
+            session.add(
+                Skill(
+                    id="skl_duplicate",
+                    name="web_research",
+                    version=rows["web_research"].version,
+                    provider="builtin",
+                    manifest={},
+                    enabled=True,
+                    created_at=utcnow(),
+                )
+            )
+            with pytest.raises(IntegrityError):
+                await session.commit()
+
+        # An operator disables a skill; the next start keeps the flag but refreshes the manifest.
+        async with sessions.begin() as session:
+            await session.execute(update(Skill).where(Skill.name == "local_knowledge").values(enabled=False))
+        restarted = await sync()
+        assert not restarted.registry.is_enabled("local_knowledge")
+        assert restarted.registry.is_enabled("web_research")
+
+        # tool_calls.skill: added by the same migration, nullable for non-skill callers.
+        async with engine.connect() as connection:
+            columns = (
+                await connection.execute(
+                    text(
+                        "SELECT column_name, is_nullable FROM information_schema.columns "
+                        "WHERE table_schema = :db AND table_name = 'tool_calls' AND column_name = 'skill'"
+                    ),
+                    {"db": database},
+                )
+            ).all()
+        assert columns == [("skill", "YES")]
+    finally:
+        await engine.dispose()

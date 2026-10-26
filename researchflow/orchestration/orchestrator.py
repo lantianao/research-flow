@@ -56,11 +56,13 @@ class Orchestrator:
         checkpointer: BaseCheckpointSaver | None = None,
         retrieval: Any | None = None,
         cache: Any | None = None,
+        skills: Any | None = None,  # SkillStack: registry + policy + executor factory
     ) -> None:
         self._settings = settings
         self._repo = repo
         self._costs = CostTracker()
         self._cache = cache
+        self._skills = skills
         self._llm = llm or self._cached_llm(UpstreamStructuredLLM(cost_callback=self._costs), settings)
         self._retrieval = retrieval
         self._tools = tools  # None: a per-run toolbox is built so local_search knows the user
@@ -145,6 +147,10 @@ class Orchestrator:
     def _context(
         self, task_id: str, run_id: str, user_id: str, query: str, emit: EmitEvent, sources: tuple[str, ...]
     ) -> RunContext:
+        tools = self._tools or self._cached_tools(UpstreamToolBox(retrieval=self._retrieval, user_id=user_id), user_id)
+        executor, router = (None, None)
+        if self._skills is not None:
+            executor, router = self._skills.for_run(tools, self._llm)
         return RunContext(
             task_id=task_id,
             run_id=run_id,
@@ -154,11 +160,13 @@ class Orchestrator:
             repo=self._repo,
             emit=emit,
             budget=Budget.from_settings(self._settings),
-            tools=self._tools or self._cached_tools(UpstreamToolBox(retrieval=self._retrieval, user_id=user_id), user_id),
+            tools=tools,
             llm=self._llm,
             research_subquery=self._research_subquery,
             costs=self._costs,
             parallel_slots=asyncio.Semaphore(self._settings.max_parallel_steps),
+            skills=executor,
+            skill_router=router,
         )
 
     def _cached_llm(self, llm: Any, settings: Settings) -> Any:

@@ -51,6 +51,10 @@ class ResearchState(TypedDict, total=False):
     tool_results: Annotated[list[ToolResult], add]
     iterations: int
     pending_action: dict[str, Any] | None  # single writer (agent), no reducer needed
+    # Stage one of skill selection (DESIGN §11.3). Written once by `select_skills`;
+    # the tool guard refuses anything outside this set, so a missing field would
+    # silently disable that restriction.
+    selected_skills: list[str]
 
     # Plan-and-Execute: `plan` is replaced wholesale by planner/replanner only
     plan: list[PlanStep]

@@ -48,6 +48,9 @@ class RunContext:
     # Caps how many sub-questions actually run at once, independently of how many
     # the graph fans out (DESIGN §10.2).
     parallel_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(3))
+    # Skill registry + policy + execution (Phase 5). None: call the tools directly.
+    skills: Any | None = None
+    skill_router: Any | None = None
 
     @asynccontextmanager
     async def step(self, step_key: str, node_name: str):
@@ -74,31 +77,59 @@ class RunContext:
             "step.completed", {"step_key": step_key, "node": node_name, "status": recorder.status, "summary": recorder.summary[:200]}
         )
 
-    async def call_tool(self, tool: str, arguments: dict[str, Any], step_id: str | None = None) -> ToolOutcome:
-        """Guarded tool call: unknown tools and bad arguments are rejected, every attempt is audited."""
+    async def call_tool(
+        self,
+        tool: str,
+        arguments: dict[str, Any],
+        step_id: str | None = None,
+        selected_skills: tuple[str, ...] = (),
+    ) -> ToolOutcome:
+        """Guarded tool call. Routing, permissions, rate limits and execution live in
+        `SkillExecutor`; this method owns the audit trail and the tool.* events, so a
+        rejection is recorded exactly like a success (DESIGN §11.3)."""
         digest = arguments_hash(arguments)
         await self.emit("tool.called", {"tool": tool, "arguments_hash": digest})
-        outcome = self._validate(tool, arguments)
         started = time.monotonic()
-        if outcome is None:
-            try:
-                if tool == "web_search":
-                    outcome = await self.tools.web_search(arguments["query"])
-                elif tool == "local_search":
-                    outcome = await self.tools.local_search(arguments["query"])
-                else:
-                    outcome = await self.tools.fetch_page(arguments["url"])
-            except Exception as exc:  # defensive: tools are expected to return, not raise
-                logger.exception("tool raised", extra={"run_id": self.run_id, "tool": tool})
-                outcome = ToolOutcome(status="failed", content=f"{type(exc).__name__}: {exc}"[:200], error_code="TOOL_FAILED")
+        if self.skills is not None:
+            outcome, skill = await self.skills.execute(tool, arguments, selected_skills)
+        else:  # no registry wired (older tests): keep the direct guarded path
+            outcome, skill = await self._call_directly(tool, arguments), None
         latency_ms = int((time.monotonic() - started) * 1000)
         await self.repo.record_tool_call(
-            self.run_id, tool, digest, outcome.status, step_id=step_id, latency_ms=latency_ms, error_code=outcome.error_code
+            self.run_id,
+            tool,
+            digest,
+            outcome.status,
+            step_id=step_id,
+            latency_ms=latency_ms,
+            error_code=outcome.error_code,
+            skill=skill,
         )
         await self.emit(
-            "tool.completed", {"tool": tool, "status": outcome.status, "latency_ms": latency_ms, "error_code": outcome.error_code}
+            "tool.completed",
+            {
+                "tool": tool,
+                "skill": skill,
+                "status": outcome.status,
+                "latency_ms": latency_ms,
+                "error_code": outcome.error_code,
+            },
         )
         return outcome
+
+    async def _call_directly(self, tool: str, arguments: dict[str, Any]) -> ToolOutcome:
+        rejected = self._validate(tool, arguments)
+        if rejected is not None:
+            return rejected
+        try:
+            if tool == "web_search":
+                return await self.tools.web_search(arguments["query"])
+            if tool == "local_search":
+                return await self.tools.local_search(arguments["query"])
+            return await self.tools.fetch_page(arguments["url"])
+        except Exception as exc:  # defensive: tools are expected to return, not raise
+            logger.exception("tool raised", extra={"run_id": self.run_id, "tool": tool})
+            return ToolOutcome(status="failed", content=f"{type(exc).__name__}: {exc}"[:200], error_code="TOOL_FAILED")
 
     def _validate(self, tool: str, arguments: dict[str, Any]) -> ToolOutcome | None:
         """Return a rejection outcome, or None when the call may proceed."""

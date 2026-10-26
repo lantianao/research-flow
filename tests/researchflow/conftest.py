@@ -256,6 +256,7 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
         checkpoint_saver: Any = None,
         research_subquery: Any = None,
         build_rag: Callable[..., tuple[Any, Any]] | None = None,
+        skills: Any = None,
         **setting_overrides: Any,
     ) -> AsyncIterator[Harness]:
         settings = make_settings(tmp_path, **setting_overrides)
@@ -283,6 +284,7 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
             redis=fake_redis,
             session_factory=session_factory,
             build_rag=capture if build_rag else None,
+            skills=skills,
             mount_upstream=mount_upstream,
             orchestrator_factory=lambda retrieval: Orchestrator(
                 settings=settings,
@@ -292,6 +294,7 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
                 research_subquery=research_subquery or adapter.research_subquery,
                 checkpointer=checkpoint_saver,
                 retrieval=retrieval,
+                skills=skills,  # None keeps the direct tool path (pre-Phase-5 behaviour)
             ),
         )
         try:

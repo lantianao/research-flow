@@ -17,14 +17,19 @@ from researchflow.orchestration.state import ResearchState, ToolResult
 
 logger = logging.getLogger(__name__)
 
-_TOOL_LINES = "\n".join(
-    "- {name}({args}): {description}".format(
-        name=name,
-        args=", ".join(f"{arg}: {kind}" for arg, kind in spec["arguments"].items()),
-        description=spec["description"],
+def _builtin_tool_lines(names: list[str]) -> str:
+    return "\n".join(
+        "- {name}({args}): {description}".format(
+            name=name,
+            args=", ".join(f"{arg}: {kind}" for arg, kind in TOOL_SPECS[name]["arguments"].items()),
+            description=TOOL_SPECS[name]["description"],
+        )
+        for name in names
+        if name in TOOL_SPECS
     )
-    for name, spec in TOOL_SPECS.items()
-)
+
+
+_TOOL_LINES = _builtin_tool_lines(list(TOOL_SPECS))
 
 # str.replace, not str.format/f-string: the prompt contains JSON braces.
 SYSTEM_PROMPT = """You are a research agent. Answer the user's question using the tools.
@@ -65,6 +70,32 @@ def _context(runtime: Runtime) -> RunContext:
     return runtime.context["rf"]
 
 
+async def select_skills(state: ResearchState, runtime: Runtime) -> dict[str, Any]:
+    """Stage one: pick the capability domains this task may use (DESIGN §11.3).
+
+    The guard later refuses tools outside this set, so the agent cannot reach a
+    skill the router did not choose.
+    """
+    ctx = _context(runtime)
+    if ctx.skill_router is None:
+        return {}
+    async with ctx.step("select_skills", "select_skills") as step:
+        selection = await ctx.skill_router.select(state["query"], ctx.sources)
+        step.done(f"{', '.join(selection.skills) or 'none'} ({selection.reason})")
+    await ctx.emit("skill.selected", {"skills": list(selection.skills), "reason": selection.reason})
+    return {"selected_skills": list(selection.skills)}
+
+
+async def _prompt_for(ctx: RunContext, state: ResearchState) -> str:
+    """List only the tools of the selected skills, so the prompt stays small and
+    matches what the guard will actually allow."""
+    selected = tuple(state.get("selected_skills", ()))
+    if ctx.skills is None or not selected:
+        return SYSTEM_PROMPT
+    lines = await ctx.skills.tool_catalog(selected, state["query"])
+    return SYSTEM_PROMPT.replace(_TOOL_LINES, lines) if lines else SYSTEM_PROMPT
+
+
 async def agent(state: ResearchState, runtime: Runtime) -> dict[str, Any]:
     """Decide the next action; budget exhaustion turns into a forced finish."""
     ctx = _context(runtime)
@@ -76,7 +107,7 @@ async def agent(state: ResearchState, runtime: Runtime) -> dict[str, Any]:
 
     async with ctx.step(f"agent-{iterations}", "agent") as step:
         decision = await ctx.llm.json(
-            SYSTEM_PROMPT,
+            await _prompt_for(ctx, state),
             f"Question: {state['query']}\n\nObservations so far:\n{_observation_block(state.get('tool_results', []))}",
             max_tokens=2000,
         )
@@ -98,7 +129,9 @@ async def execute_tool(state: ResearchState, runtime: Runtime) -> dict[str, Any]
     arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
 
     async with ctx.step(f"tool-{state.get('iterations', 0)}", "execute_tool") as step:
-        outcome = await ctx.call_tool(tool, arguments, step_id=step.step_id)
+        outcome = await ctx.call_tool(
+            tool, arguments, step_id=step.step_id, selected_skills=tuple(state.get("selected_skills", ()))
+        )
         step.done(f"{tool}: {outcome.status}", status="succeeded" if outcome.status == "succeeded" else "failed")
 
     result: ToolResult = {
@@ -127,10 +160,12 @@ def _next(state: ResearchState) -> str:
 
 def build_react_graph() -> StateGraph:
     graph = StateGraph(ResearchState)
+    graph.add_node("select_skills", select_skills)
     graph.add_node("agent", agent)
     graph.add_node("execute_tool", execute_tool)
     graph.add_node("finalize", finalize)
-    graph.set_entry_point("agent")
+    graph.set_entry_point("select_skills")
+    graph.add_edge("select_skills", "agent")
     graph.add_conditional_edges("agent", _next, {"execute_tool": "execute_tool", "finalize": "finalize"})
     graph.add_edge("execute_tool", "agent")
     graph.add_edge("finalize", END)

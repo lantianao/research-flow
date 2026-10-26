@@ -175,6 +175,15 @@ async def delete_document(document_id: str, request: Request, user_id: UserId) -
     return Response(status_code=204)
 
 
+@api_router.get("/skills")
+async def list_skills(request: Request, user_id: UserId) -> dict[str, Any]:
+    """Registered skills with their tools, risk level and enable state (DESIGN §11)."""
+    stack = getattr(request.app.state, "skills", None)
+    if stack is None:
+        return {"skills": []}
+    return {"skills": stack.registry.describe()}
+
+
 @api_router.get("/cache/stats")
 async def cache_stats(request: Request, user_id: UserId) -> dict[str, Any]:
     """Cache hit/miss/bypass/error counters since process start (DESIGN §13.3)."""

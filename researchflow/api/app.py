@@ -24,6 +24,7 @@ from researchflow.orchestration.orchestrator import Orchestrator
 from researchflow.persistence.db import create_engine, create_session_factory
 from researchflow.persistence.repository import TaskRepository
 from researchflow.runtime.runner import InProcessTaskRunner
+from researchflow.skills.stack import SkillStack
 from researchflow.services.tasks import TaskService
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ def create_app(
     redis: Redis | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     build_rag: Callable[..., tuple[Any, Any]] | None = None,
+    skills: Any | None = None,
     qdrant: Any | None = None,
     mount_upstream: bool = True,
 ) -> FastAPI:
@@ -141,11 +143,23 @@ def create_app(
                 builder(settings, sessions, publisher, runner) if builder is not None else (None, None)
             )
 
+            # Phase 5: skill registry + policy + MCP discovery, shared by the API and
+            # the orchestrator so both see the same enabled skills and MCP tools.
+            skill_stack = skills if skills is not None else SkillStack(settings, redis=redis_client)
+            await skill_stack.sync_to_db(sessions)
+            await skill_stack.discover()
+            stack.push_async_callback(skill_stack.aclose)
+
             run_orchestrator = (
                 orchestrator
                 or (orchestrator_factory(retrieval_service) if orchestrator_factory else None)
                 or Orchestrator(
-                    settings=settings, repo=repo, checkpointer=saver, retrieval=retrieval_service, cache=cache_store
+                    settings=settings,
+                    repo=repo,
+                    checkpointer=saver,
+                    retrieval=retrieval_service,
+                    cache=cache_store,
+                    skills=skill_stack,
                 )
             )
             service = TaskService(
@@ -163,6 +177,7 @@ def create_app(
             app.state.retrieval = retrieval_service
             app.state.documents = documents_service
             app.state.cache = cache_store
+            app.state.skills = skill_stack
 
             await service.recover_orphans()
             stack.push_async_callback(service.shutdown)

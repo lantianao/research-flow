@@ -1,0 +1,40 @@
+name: github_research
+version: 1.1.0
+description: Search GitHub repositories, files, commits and issues for technical research.
+provider: mcp
+server: github
+# Tools come from the server at runtime; `allowed_tools` is the gate.
+tools: []
+# Default deny. The GitHub MCP server exposes 46 tools, 20 of which write
+# (create_or_update_file, delete_file, merge_pull_request, issue_write, ...).
+# Only the read-only ones useful for research are listed, so anything the server
+# adds later stays unavailable until it is reviewed. Deliberately excluded
+# besides every write tool: get_me, get_teams, get_team_members,
+# list_repository_collaborators, search_users (identity and org-private data),
+# run_secret_scanning and ui_get.
+allowed_tools:
+  - search_repositories
+  - search_code
+  - search_commits
+  - search_issues
+  - search_pull_requests
+  - get_file_contents
+  - get_commit
+  - list_commits
+  - list_branches
+  - list_tags
+  - list_issues
+  - list_pull_requests
+  - list_releases
+  - issue_read
+  - pull_request_read
+permissions:
+  data_access: public
+  side_effect: read_only
+cache:
+  enabled: true
+  ttl_seconds: 600
+limits:
+  timeout_seconds: 20
+  rate_limit_per_minute: 30
+tags: [source-code, repository, commits, issues, primary-source]

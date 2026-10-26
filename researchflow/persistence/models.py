@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
 from sqlalchemy.dialects.mysql import DATETIME as MYSQL_DATETIME
 from sqlalchemy.dialects.mysql import LONGBLOB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -92,6 +92,7 @@ class ToolCall(Base):
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     run_id: Mapped[str] = mapped_column(ForeignKey("agent_runs.id"), index=True)
     step_id: Mapped[str | None] = mapped_column(ForeignKey("run_steps.id"))
+    skill: Mapped[str | None] = mapped_column(String(64))  # which capability domain owned the tool
     tool: Mapped[str] = mapped_column(String(64))
     arguments_hash: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(16))
@@ -201,3 +202,19 @@ class Chunk(Base):
     page: Mapped[int | None] = mapped_column(Integer)
     char_count: Mapped[int] = mapped_column(Integer)
     content_hash: Mapped[str] = mapped_column(String(64))
+
+
+class Skill(Base):
+    """Registered skills. The manifest on disk is the source of truth for behaviour;
+    this table stores the enable flag an operator can flip without a redeploy."""
+
+    __tablename__ = "skills"
+    __table_args__ = (UniqueConstraint("name", "version", name="uq_skills_name_version"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    version: Mapped[str] = mapped_column(String(16))
+    provider: Mapped[str] = mapped_column(String(16))
+    manifest: Mapped[dict] = mapped_column(JSON)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP_US, default=utcnow)

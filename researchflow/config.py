@@ -62,6 +62,13 @@ class Settings(BaseSettings):
     tool_cache_ttl_seconds: int = Field(600, alias="TOOL_CACHE_TTL_SECONDS", ge=1)
     retrieval_cache_ttl_seconds: int = Field(900, alias="RETRIEVAL_CACHE_TTL_SECONDS", ge=1)
     cache_empty_ttl_seconds: int = Field(60, alias="CACHE_EMPTY_TTL_SECONDS", ge=1)
+
+    # Skills and MCP (Phase 5)
+    mcp_enabled: bool = Field(True, alias="MCP_ENABLED")
+    mcp_allowed_servers: str = Field("github", alias="MCP_ALLOWED_SERVERS")
+    github_mcp_url: str = Field("https://api.githubcopilot.com/mcp/", alias="GITHUB_MCP_URL")
+    max_skills: int = Field(2, alias="MAX_SKILLS", ge=1)
+    mcp_max_tools: int = Field(3, alias="MCP_MAX_TOOLS", ge=1)
     idempotency_retention_hours: int = Field(24, alias="IDEMPOTENCY_RETENTION_HOURS", ge=1)
     sse_stream_retention_seconds: int = Field(86400, alias="SSE_STREAM_RETENTION_SECONDS", ge=60)
     sse_stream_maxlen: int = Field(10000, alias="SSE_STREAM_MAXLEN", ge=100)
@@ -81,6 +88,12 @@ class Settings(BaseSettings):
 
     def workflows(self) -> tuple[str, ...]:
         return tuple(name.strip() for name in self.enabled_workflows.split(",") if name.strip())
+
+    def mcp_servers(self) -> tuple[str, ...]:
+        """Allowlist: an MCP server not listed here is never connected or called."""
+        if not self.mcp_enabled:
+            return ()
+        return tuple(name.strip() for name in self.mcp_allowed_servers.split(",") if name.strip())
 
 
 @lru_cache

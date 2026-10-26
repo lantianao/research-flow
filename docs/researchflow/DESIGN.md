@@ -107,6 +107,7 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
 | ADR-014 | Phase 3 Hybrid RAG：OpenAI embedding、自实现 BM25 分词、可选 LLM 重排、Qdrant 索引 | 已确认 |
 | ADR-015 | Phase 4 缓存：三类 Cache 共用 Store、版本化 Key、single-flight、无显式失效 | 已确认 |
 | ADR-016 | 项目目标与验收口径：简历导向、结构与结果正确；量化对比转为可选 | 已确认 |
+| ADR-017 | Phase 5 Skill Registry：远程 GitHub MCP、两阶段选择（复用上游 selector）、只放开只读、按 Skill 审计 | 已确认 |
 
 ### ADR-001：Fork 路线
 
@@ -308,6 +309,41 @@ ResearchFlow 是基于 GPT Researcher 二次开发的智能研究平台。它保
   - 检索标注集与量化对比、以及其它基准测量，移入第 29 节「可选增强」，仅在主要功能完成后、或用户要求时进行；
   - 取舍原则：优先"再覆盖一个技术栈"，而非"把已实现部分调到最优"；基准与评测只在成本极低时顺带做。
 - **不影响**：正确性相关的要求一律保留——错误码与降级行为、超时与取消、迁移可回滚、权限与 scope 隔离、审计记录、测试不得调用付费 API。
+
+### ADR-017：Phase 5 MCP Skill Registry 决策
+
+**决策（2026-10-23 确认）**
+
+| 项 | 决定 |
+|---|---|
+| GitHub MCP 接入 | 官方托管远程 HTTP（`GITHUB_MCP_URL`，默认 `https://api.githubcopilot.com/mcp/`），PAT 经 `connection_headers` 的 Bearer 传入；不拉镜像、不起本地进程 |
+| 第一阶段（选 Skill） | 规则/标签优先（仓库、源码、提交 → `github_research`；我的文档、知识库 → `local_knowledge`；`sources` 含 `local` 视为显式要求），判不了用结构化 LLM 选，失败降级为 `web_research`；上限 `MAX_SKILLS` |
+| 第二阶段（选 Tool） | **复用上游 `MCPToolSelector`**，仅当 MCP 工具数超过 `MCP_MAX_TOOLS` 时触发；其自带关键词兜底 |
+| 使用范围 | **只给 ReAct**。Plan-and-Execute 的子问题仍交上游研究，不经 Skill 层 |
+| 权限 | 只允许 `risk_level` 为 `safe` 或 `read_only_sensitive`；`write`/`dangerous` 一律拒绝 |
+| MCP 工具白名单 | MCP 类 Manifest **必须**声明 `allowed_tools`（缺失即拒绝加载）；运行时发现结果与白名单取交集后才进注册表，未列入者按 `UNKNOWN_TOOL` 拒绝并入审计。默认拒绝，而非按 `side_effect` 推断——实测官方 GitHub MCP 暴露 46 个工具，其中 20 个是写操作，且 `issue_write`、`pull_request_review_write`、`sub_issue_write` 无法靠命名前缀识别 |
+| 限流 | 每 Skill 每分钟计数（Redis `INCR` + 120 s 过期）；Redis 故障时放行并记 warning |
+| 审计 | `tool_calls` 增 `skill` 列；**三类拒绝（未注册工具、Skill 未选中/禁用/越权、限流）同样写入审计**，status 为 `rejected` |
+
+**复用边界**
+
+| 能力 | 归属 |
+|---|---|
+| MCP 连接、传输、凭据传递、工具发现 | 上游 `gpt_researcher/mcp/client.py:MCPClientManager` |
+| 在候选工具中选具体 Tool | 上游 `gpt_researcher/mcp/tool_selector.py:MCPToolSelector` |
+| 绑定工具并自跑调用循环 | **不用** 上游 `MCPResearchSkill`：它会绕过本项目的守卫、预算与审计 |
+| Manifest、权限分级、限流、按 Skill 审计、第一阶段筛选 | 本项目新增（上游无此层） |
+
+**偏离与限制**
+
+- **Plan-and-Execute 不经 Skill 层**：其工具调用由上游自行完成，不受本项目的权限、限流与审计覆盖。需要时应通过上游的 `mcp_configs` + `RETRIEVER=mcp` 另行开启，并在文档中标明该路径不受治理。
+- **MCP 工具 Schema 不落库**：仅运行时发现并缓存在进程内；重启后重新发现。`skills` 表只存 Manifest 与启用开关。
+- **白名单需人工维护**：上游 MCP Server 新增只读工具后不会自动可用，需评估后加入 `allowed_tools`。这是刻意的取舍——宁可漏用，不可误放。白名单当前覆盖 15 个（搜仓库/代码/提交/Issue/PR、读文件、看提交与分支标签发布）；刻意排除 `get_me`、`get_teams`、`get_team_members`、`list_repository_collaborators`、`search_users`（身份与组织私密信息）、`run_secret_scanning`、`ui_get`。
+- **PAT 自身权限是第二道防线而非第一道**：代码层已默认拒绝写工具，但仍应签发只读 PAT。
+- **PAT 只从环境变量读**，仅传给 MCP 客户端；不进日志、事件、缓存 Key 或 `tool_calls`。
+- **MCP 不可用时（未配 PAT、依赖缺失、连接失败）**，`github_research` 因工具列表为空而自动不可用，其余 Skill 不受影响。
+- **Manifest 校验失败只跳过该文件**，不影响其它 Skill 加载；失败会记 exception 日志。
+- `skills` 表的 `enabled` 可由运维改写；Manifest 的行为定义仍以磁盘文件为准（启动时覆盖写回 `manifest` 列）。
 
 ## 4. Fork 与上游同步策略
 

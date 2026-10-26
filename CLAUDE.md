@@ -6,11 +6,13 @@
 
 ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一层 Agent Orchestration Runtime：LangGraph 自适应工作流、Hybrid RAG（Qdrant）、Redis 多层缓存与事件流、MySQL 持久化、MCP Skill Registry、FastAPI Task API + SSE。
 
-**当前状态：Phase 4（缓存）已实现，未提交。** 已提交：MVP-0（`77993e2b`）、Phase 2（`e7ee4199`、`f0a0a2ad`）、Phase 3（`0d3511fa`）。Phase 4 新增：Exact LLM / Tool / Retrieval 三类 Redis 缓存，版本化 Key、TTL 抖动、single-flight、故障降级、`GET /api/v1/cache/stats` 命中率。决策与限制见 DESIGN ADR-015。
+**当前状态：Phase 5（MCP Skill Registry）代码已实现，未测试、未提交。** 已提交：MVP-0（`77993e2b`）、Phase 2（`e7ee4199`、`f0a0a2ad`）、Phase 3（`0d3511fa`）、Phase 4（`c05af0cb`）、目标与可选项文档（`8dd3db4a`）。Phase 5 新增：Skill Manifest 与注册表、权限分级与 Redis 限流、复用上游 MCP 客户端接入远程 GitHub MCP、两阶段选择（第二阶段复用上游 selector）、统一执行管道、`tool_calls.skill` 审计、`GET /api/v1/skills`、迁移 0005。决策与限制见 DESIGN ADR-017。
 
-单元测试 91 通过（Phase 4 新增 15），集成测试 6 通过（真实 MySQL/Redis/Qdrant），上游回归 485 通过 / 16 个已知失败（基线内）。
+真实 MCP 连通性已验证（远程 GitHub MCP：46 个工具发现成功、只读工具真实调用成功、PAT 未泄漏；经 Manifest 白名单后只暴露 15 个只读工具，写工具按 `UNKNOWN_TOOL` 拒绝）。
 
-**未完成**：Phase 4 统一提交；下一阶段为 Phase 5 MCP Skill Registry。
+测试基线（Phase 5 后）：单元 166 通过（新增 75）、集成 7 通过（真实 MySQL/Redis/Qdrant）、上游回归 556 通过 / 16 个已知失败（基线内）。
+
+**未完成**：Phase 5 统一提交。
 
 ## 项目目标与取舍（ADR-016）
 
@@ -24,7 +26,7 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 - 上游代码（原样保留）：`gpt_researcher/`、`backend/`（FastAPI 入口 `backend/server/app.py`）、`multi_agents/`、`deep_agents/`、`skills/`、`mcp-server/`、`evals/`、`frontend/`、`tests/`。
 - 上游 `docs/` 是 Docusaurus 文档站点，不要在其中放 ResearchFlow 文档。
 - ResearchFlow 文档：`docs/researchflow/`（`DESIGN.md`、`UPSTREAM_BASELINE.md`、`UPSTREAM_CHANGES.md`、`UPSTREAM_README.md`）。
-- ResearchFlow 代码：`researchflow/`（`api/` 入口与路由、`services/` 任务与文档生命周期、`orchestration/` 状态/预算/路由/图/Checkpoint、`retrieval/` 分词/稀疏/切分/索引/融合/重排/入库、`cache/` Key/Store 与三类缓存、`runtime/` Runner、`adapters/` 上游适配与工具、`events/` Redis Stream 与 SSE、`persistence/` 模型/仓储/迁移）、`tests/researchflow/`（`unit/`、`integration/`）、`docker-compose.researchflow.yml`、`requirements-researchflow.txt`。
+- ResearchFlow 代码：`researchflow/`（`api/` 入口与路由、`services/` 任务与文档生命周期、`orchestration/` 状态/预算/路由/图/Checkpoint、`retrieval/` 分词/稀疏/切分/索引/融合/重排/入库、`cache/` Key/Store 与三类缓存、`skills/` Manifest/注册表/权限/限流/MCP/执行管道、`runtime/` Runner、`adapters/` 上游适配与工具、`events/` Redis Stream 与 SSE、`persistence/` 模型/仓储/迁移）、`tests/researchflow/`（`unit/`、`integration/`）、`docker-compose.researchflow.yml`、`requirements-researchflow.txt`。
 - 图节点通过 LangGraph `runtime.context["rf"]`（`orchestration/context.py:RunContext`）拿到仓储、事件、预算与工具；State 里只放可序列化数据。
 - 理解上游时可参考上游提供的 `.claude/SKILL.md` 与 `.claude/references/`；其中与本文件冲突的规则以本文件为准。
 
@@ -50,6 +52,7 @@ ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一�
 | ADR-014 | Phase 3：OpenAI embedding、自实现 jieba+TF 稀疏向量（Qdrant 算 IDF）、默认不重排、txt/md 自行解码（上游 MD loader 要联网且丢标题） |
 | ADR-015 | Phase 4：三类缓存共用 `CacheStore`、Key 含版本与全部影响结果的字段、不缓存失败/拒绝的工具结果、无显式失效（Key 自然换） |
 | ADR-016 | 项目目标：简历导向、结构与结果正确；量化对比与基准为可选增强（DESIGN §29） |
+| ADR-017 | Phase 5：远程 GitHub MCP（PAT 走 header）、规则优先选 Skill + 上游 selector 选 Tool、只放开只读、MCP 工具需 Manifest 白名单（默认拒绝）、三类拒绝均入审计；Plan-and-Execute 不经 Skill 层 |
 
 ## 工作流程（必须遵守）
 

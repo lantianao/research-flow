@@ -1,0 +1,16 @@
+name: local_knowledge
+version: 1.0.0
+description: Search the user's own indexed documents (hybrid dense + BM25 retrieval).
+provider: builtin
+tools:
+  - local_search
+permissions:
+  data_access: private
+  side_effect: read_only
+cache:
+  enabled: true
+  ttl_seconds: 900
+limits:
+  timeout_seconds: 20
+  rate_limit_per_minute: 60
+tags: [documents, local, knowledge-base]

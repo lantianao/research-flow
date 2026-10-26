@@ -235,6 +235,7 @@ class TaskRepository:
         step_id: str | None = None,
         latency_ms: int | None = None,
         error_code: str | None = None,
+        skill: str | None = None,
     ) -> None:
         async with self._sessions.begin() as session:
             session.add(
@@ -242,6 +243,7 @@ class TaskRepository:
                     id=new_id("tc"),
                     run_id=run_id,
                     step_id=step_id,
+                    skill=skill,
                     tool=tool,
                     arguments_hash=arguments_hash,
                     status=status,

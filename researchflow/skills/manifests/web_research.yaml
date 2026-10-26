@@ -1,0 +1,17 @@
+name: web_research
+version: 1.0.0
+description: Search the public web and read the pages it finds.
+provider: builtin
+tools:
+  - web_search
+  - fetch_page
+permissions:
+  data_access: public
+  side_effect: read_only
+cache:
+  enabled: true
+  ttl_seconds: 600
+limits:
+  timeout_seconds: 30
+  rate_limit_per_minute: 60
+tags: [web, search, primary-source]
