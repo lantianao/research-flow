@@ -3,7 +3,20 @@
 
 # Persistence
 aiomysql>=0.2.0
+# aiomysql 0.3.2 (the latest release) imports and calls
+# pymysql.converters.escape_bytes_prefixed, which PyMySQL removed in 1.2.1 and
+# 1.2.3 turned into the string "DO NOT IMPORT THIS!!!". Any MySQL write that
+# escapes bytes -- every LangGraph checkpoint -- then dies with
+# "TypeError: 'str' object is not callable". 1.2.0 is the last version that
+# still has it. Lift this once aiomysql stops importing the removed name.
+PyMySQL>=1.1.0,<1.2.1
 alembic>=1.13.0
+# SQLAlchemy's asyncio layer imports greenlet, but it ships as the optional
+# `sqlalchemy[asyncio]` extra and upstream's requirements.txt does not pull it.
+# The Windows dev environment had it transitively, so this only surfaced in the
+# container: alembic failed at import with "requires that the Python 'greenlet'
+# library is installed".
+greenlet>=3.0.0
 
 # Events
 redis>=5.0.0

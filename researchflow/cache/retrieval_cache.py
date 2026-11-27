@@ -37,6 +37,10 @@ class CachedRetrievalService:
         self._tokenizer_version = tokenizer_version
         self._embedding_model = embedding_model
 
+    async def ping(self) -> None:
+        """Forwarded, not inherited: this class wraps the service rather than subclassing it."""
+        await self._inner.ping()
+
     async def search(self, query: str, user_id: str, top_k: int | None = None) -> list[Evidence]:
         if not self._settings.retrieval_cache_enabled or not query.strip():
             self._store.bypass(CACHE_TYPE)

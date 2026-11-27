@@ -1,0 +1,57 @@
+# ResearchFlow application image. Separate from the upstream Dockerfile, which
+# installs only requirements.txt and runs `main:app` -- it has none of our
+# dependencies (aiomysql, alembic, redis, langgraph-checkpoint-mysql,
+# qdrant-client, jieba) and the wrong entry point.
+#
+# Build:  docker compose -f docker-compose.researchflow.yml build
+# Run:    docker compose -f docker-compose.researchflow.yml up -d --wait
+
+# 3.11, not upstream's 3.12: .python-version pins 3.11 and the whole test
+# baseline was produced on it. Do not "fix" this to match upstream.
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_ROOT_USER_ACTION=ignore \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# No browser stage: the default scraper is BeautifulSoup
+# (gpt_researcher/config/variables/default.py), and the Selenium/Playwright
+# scrapers import their drivers lazily, so nothing needs chromium here.
+# build-essential is purged inside the same layer so it leaves no weight.
+# multi_agents/requirements.txt is deliberately not installed: it pulls
+# weasyprint and langgraph-cli, and that path is imported lazily.
+COPY requirements.txt requirements-researchflow.txt ./
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential \
+ && pip install --no-cache-dir -r requirements.txt -r requirements-researchflow.txt \
+ && apt-get purge -y --auto-remove build-essential \
+ && rm -rf /var/lib/apt/lists/*
+
+# Explicit allow-list, never `COPY ./ ./`: this is what guarantees .env cannot
+# reach the image, regardless of which builder or ignore file is in play.
+COPY researchflow/ ./researchflow/
+COPY gpt_researcher/ ./gpt_researcher/
+COPY backend/ ./backend/
+COPY multi_agents/ ./multi_agents/
+# Required even though it is upstream's: backend/server/app.py mounts
+# frontend/static with StaticFiles(check_dir=True) at import time, so a missing
+# directory breaks the import, not just the UI.
+COPY frontend/ ./frontend/
+COPY scripts/ ./scripts/
+
+# outputs/ is created by the upstream lifespan, data/ by its report store and
+# .cache/tiktoken by litellm -- all need to be writable by the non-root user.
+RUN useradd --uid 10001 --create-home --shell /bin/bash rf \
+ && mkdir -p /app/outputs /app/data /app/my-docs /app/logs /app/.cache/tiktoken \
+ && chown -R rf:rf /app
+
+USER rf
+EXPOSE 8000
+
+# `python -m researchflow` runs exactly one uvicorn process. Never add
+# --workers: InProcessTaskRunner, recover_orphans() and the SSE publisher all
+# assume a single process.
+CMD ["python", "-m", "researchflow"]

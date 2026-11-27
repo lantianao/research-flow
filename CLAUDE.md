@@ -6,13 +6,11 @@
 
 ResearchFlow 是 GPT Researcher 的 **GitHub Fork**，在上游之上增加一层 Agent Orchestration Runtime：LangGraph 自适应工作流、Hybrid RAG（Qdrant）、Redis 多层缓存与事件流、MySQL 持久化、MCP Skill Registry、FastAPI Task API + SSE。
 
-**当前状态：Phase 5（MCP Skill Registry）代码已实现，未测试、未提交。** 已提交：MVP-0（`77993e2b`）、Phase 2（`e7ee4199`、`f0a0a2ad`）、Phase 3（`0d3511fa`）、Phase 4（`c05af0cb`）、目标与可选项文档（`8dd3db4a`）。Phase 5 新增：Skill Manifest 与注册表、权限分级与 Redis 限流、复用上游 MCP 客户端接入远程 GitHub MCP、两阶段选择（第二阶段复用上游 selector）、统一执行管道、`tool_calls.skill` 审计、`GET /api/v1/skills`、迁移 0005。决策与限制见 DESIGN ADR-017。
+**当前状态：Phase 7（容器化部署与演示）代码已实现，未测试、未提交。** 已提交至 `f7c46c74`（Phase 0–5，已推送到 `origin/main`）。Phase 7 新增：`Dockerfile.researchflow` 与配套 dockerignore、compose 的 `migrate`/`app` 服务、`RF_MOUNT_UPSTREAM` 开关、`__main__` 的日志配置、`/health/ready` 覆盖 Qdrant、演示脚本 `scripts/demo_e2e.py`、`docs/researchflow/DEPLOYMENT.md`。按用户决定，**arq Worker、MySQL 备份恢复文档、README curl 示例转为可选**（DESIGN §29）。
 
-真实 MCP 连通性已验证（远程 GitHub MCP：46 个工具发现成功、只读工具真实调用成功、PAT 未泄漏；经 Manifest 白名单后只暴露 15 个只读工具，写工具按 `UNKNOWN_TOOL` 拒绝）。
+上一阶段测试基线：单元 166 通过、集成 7 通过（真实 MySQL/Redis/Qdrant）、上游回归 556 通过 / 16 个已知失败（基线内）。
 
-测试基线（Phase 5 后）：单元 166 通过（新增 75）、集成 7 通过（真实 MySQL/Redis/Qdrant）、上游回归 556 通过 / 16 个已知失败（基线内）。
-
-**未完成**：Phase 5 统一提交。
+**未完成**：Phase 7 跑测试、手动验证（构建镜像、一键起、演示脚本）、统一提交。遗留问题见 DESIGN §29.1。
 
 ## 项目目标与取舍（ADR-016）
 
@@ -119,7 +117,13 @@ $env:GPTR_BLOCK_NETWORK = "1"
 & $PY -m pytest tests -q -p no:cacheprovider -o addopts=""              # 全量：394 上游 passed + ResearchFlow，16 个已知失败
 & $PY -m pytest tests/researchflow -q -p no:cacheprovider -o addopts=""  # ResearchFlow 单元测试
 
-# 基础设施、迁移、启动（凭据在 .env）
+# 容器化部署：一条命令起全栈（app + mysql + redis + qdrant，迁移自动跑）
+docker compose -f docker-compose.researchflow.yml up -d --build --wait
+docker compose -f docker-compose.researchflow.yml exec app python scripts/demo_e2e.py --no-paid  # 免费演示
+docker compose -f docker-compose.researchflow.yml exec app python scripts/demo_e2e.py --yes      # 完整（付费）
+# 详见 docs/researchflow/DEPLOYMENT.md；.env 保持宿主形态，容器专用值由 compose 覆盖
+
+# 本机开发：只起基础设施，应用跑在宿主（凭据在 .env）
 docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis qdrant
 & $PY -m alembic -c researchflow/persistence/alembic.ini upgrade head
 & $PY -m researchflow        # http://127.0.0.1:8000 ；上游 UI 与 /ws 仍在同一端口

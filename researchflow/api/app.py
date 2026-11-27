@@ -100,12 +100,13 @@ def create_app(
     build_rag: Callable[..., tuple[Any, Any]] | None = None,
     skills: Any | None = None,
     qdrant: Any | None = None,
-    mount_upstream: bool = True,
+    mount_upstream: bool | None = None,
 ) -> FastAPI:
     """Build the app. Tests inject fakes; production creates real clients from settings."""
     settings = settings or get_settings()
     upstream: Any = None
-    if mount_upstream:
+    # None: follow RF_MOUNT_UPSTREAM. Tests pass the flag explicitly.
+    if settings.mount_upstream if mount_upstream is None else mount_upstream:
         from backend.server.app import app as upstream  # noqa: PLC0415 - heavy, optional in tests
 
     @asynccontextmanager

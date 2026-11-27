@@ -63,10 +63,17 @@ class SkillRouter:
             return SkillSelection((), "no skills are enabled")
 
         rule_hits = [name for name, pattern in _RULES if name in available and pattern.search(query)]
-        # "local" in sources is an explicit request for the knowledge base.
+        # "local" in sources is a deliberate opt-in -- the default is web only -- so
+        # it decides on its own.
         if "local" in sources and "local_knowledge" in available and "local_knowledge" not in rule_hits:
             rule_hits.append("local_knowledge")
         if rule_hits:
+            # The caller asked for the web too, so web_research rides along: dropping
+            # it left the agent with no way to search and reports came back
+            # uncited. It never triggers the rule path by itself, or the classifier
+            # would be dead code for ordinary web queries.
+            if "web" in sources and DEFAULT_SKILL in available and DEFAULT_SKILL not in rule_hits:
+                rule_hits.append(DEFAULT_SKILL)
             picked = self._cap(rule_hits, available)
             return SkillSelection(picked, f"rule: matched {', '.join(picked)}")
 

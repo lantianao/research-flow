@@ -14,6 +14,11 @@ from researchflow.retrieval.sparse import build_sparse
 logger = logging.getLogger(__name__)
 
 
+def _chunk_id(hit: Any) -> str:
+    """The MySQL chunk id, which the index carries in the payload."""
+    return str((hit.payload or {}).get("chunk_id") or hit.id)
+
+
 @dataclass(frozen=True)
 class Evidence:
     evidence_id: str  # chunk id doubles as the evidence id in Phase 3
@@ -55,6 +60,10 @@ class RetrievalService:
         self._embedder = embedder
         self._reranker = reranker
 
+    async def ping(self) -> None:
+        """Readiness probe; raises when the index is unreachable."""
+        await self._index.ping()
+
     async def search(self, query: str, user_id: str, top_k: int | None = None) -> list[Evidence]:
         if not query.strip():
             return []
@@ -68,14 +77,16 @@ class RetrievalService:
         )
         sparse_hits = await self._index.search_sparse(build_sparse(query), flt, self._settings.bm25_top_k)
 
+        # Key by the chunk id from the payload, not the point id: Qdrant point ids
+        # are UUIDs derived from the chunk id, while callers need the MySQL id.
         payloads: dict[str, dict[str, Any]] = {}
         for hit in [*dense_hits, *sparse_hits]:
-            payloads[str(hit.id)] = hit.payload or {}
+            payloads[_chunk_id(hit)] = hit.payload or {}
 
         fused = rrf_fuse(
             {
-                "dense": [(str(hit.id), float(hit.score)) for hit in dense_hits],
-                "bm25": [(str(hit.id), float(hit.score)) for hit in sparse_hits],
+                "dense": [(_chunk_id(hit), float(hit.score)) for hit in dense_hits],
+                "bm25": [(_chunk_id(hit), float(hit.score)) for hit in sparse_hits],
             },
             k=self._settings.rrf_k,
         )

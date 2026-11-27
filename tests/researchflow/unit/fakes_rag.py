@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from researchflow.retrieval.qdrant_index import IndexPoint
+from researchflow.retrieval.qdrant_index import IndexPoint, point_id
 from researchflow.retrieval.sparse import build_sparse
 from researchflow.retrieval.tokenize import tokenize
 
@@ -44,10 +44,15 @@ class FakeIndex:
         self.points: dict[str, IndexPoint] = {}
         self.collection_dim: int | None = None
         self.deleted_versions: list[str] = []
+        self.ping_error: Exception | None = None  # set to simulate an unreachable index
 
     @property
     def name(self) -> str:
         return "fake"
+
+    async def ping(self) -> None:
+        if self.ping_error is not None:
+            raise self.ping_error
 
     async def ensure_collection(self, dim: int) -> None:
         self.collection_dim = dim
@@ -69,7 +74,11 @@ class FakeIndex:
 
     async def search_dense(self, vector: list[float], flt: Any, limit: int) -> list[_Hit]:
         hits = [
-            _Hit(id=point.chunk_id, score=sum(a * b for a, b in zip(vector, point.dense, strict=True)), payload={**point.payload, "text": point.text})
+            _Hit(
+                id=point_id(point.chunk_id),
+                score=sum(a * b for a, b in zip(vector, point.dense, strict=True)),
+                payload={**point.payload, "chunk_id": point.chunk_id, "text": point.text},
+            )
             for point in self.points.values()
             if self._matches(point, flt)
         ]
@@ -87,7 +96,13 @@ class FakeIndex:
                 for index, weight in wanted.items()
             )
             if overlap:
-                hits.append(_Hit(id=point.chunk_id, score=overlap, payload={**point.payload, "text": point.text}))
+                hits.append(
+                    _Hit(
+                        id=point_id(point.chunk_id),
+                        score=overlap,
+                        payload={**point.payload, "chunk_id": point.chunk_id, "text": point.text},
+                    )
+                )
         return sorted(hits, key=lambda hit: -hit.score)[:limit]
 
     async def delete_document(self, user_id: str, document_id: str) -> None:

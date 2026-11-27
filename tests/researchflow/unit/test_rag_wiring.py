@@ -167,3 +167,26 @@ async def test_react_can_use_local_search(rag_harness_factory):
 
     assert body["report"]["content"].startswith("# From my notes")
     assert [(call.tool, call.status) for call in calls] == [("local_search", "succeeded")]
+
+
+async def test_readiness_reports_the_index(rag_harness_factory):
+    """DESIGN §21.2: readiness covers MySQL, Redis and Qdrant."""
+    async with rag_harness_factory() as h:
+        healthy = await h.client.get("/health/ready")
+        h.index.ping_error = ConnectionError("qdrant is gone")
+        degraded = await h.client.get("/health/ready")
+
+    assert healthy.status_code == 200
+    assert healthy.json()["checks"] == {"mysql": "ok", "redis": "ok", "qdrant": "ok"}
+    assert degraded.status_code == 503
+    assert degraded.json()["checks"]["qdrant"] == "unavailable"
+
+
+async def test_readiness_omits_the_index_when_there_is_none(harness_factory):
+    """With QDRANT_URL empty the app runs without an index; readiness must not
+    invent a dependency it does not have."""
+    async with harness_factory(QDRANT_URL="") as h:
+        ready = await h.client.get("/health/ready")
+
+    assert ready.status_code == 200
+    assert ready.json()["checks"] == {"mysql": "ok", "redis": "ok"}

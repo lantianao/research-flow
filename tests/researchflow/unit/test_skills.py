@@ -524,3 +524,22 @@ async def test_tools_without_a_name_are_ignored():
     nameless = FakeMCPTool(name="")
     provider = provider_for(FakeManager([nameless, FakeMCPTool(name="search_repositories")]))
     assert await provider.tool_names() == ["search_repositories"]
+
+
+async def test_requesting_both_sources_keeps_both_skills():
+    """sources=["web","local"] used to return local_knowledge alone, so the agent
+    had no way to search and reports came back with no citations."""
+    selection = await router_for(registry_with_github()).select("a question with no rule hit", sources=("web", "local"))
+    assert set(selection.skills) == {"local_knowledge", "web_research"}
+
+
+async def test_a_rule_hit_still_leaves_room_for_the_web():
+    selection = await router_for(registry_with_github()).select("which repository implements this?", sources=("web",))
+    assert selection.skills == ("github_research", "web_research")
+
+
+async def test_the_web_source_alone_does_not_bypass_the_classifier():
+    """Otherwise the classifier would be dead code: "web" is the default source."""
+    llm = FakeLLM(responses=[{"skills": ["web_research"], "reason": "general"}], auto=False)
+    selection = await router_for(registry_with_github(), llm).select("a question with no rule hit", sources=("web",))
+    assert selection.reason == "general" and len(llm.calls) == 1

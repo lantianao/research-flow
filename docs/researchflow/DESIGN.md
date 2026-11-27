@@ -1261,6 +1261,21 @@ $env:GPTR_BLOCK_NETWORK = "1"
 - readiness：MySQL、Redis、Qdrant 与必需配置可用；
 - optional dependency status：Reranker/MCP 等可降级组件状态。
 
+### 21.3 容器部署（Phase 7）
+
+```bash
+cp .env.example .env            # 填 RF_API_KEY、MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD、OPENAI_API_KEY、TAVILY_API_KEY
+docker compose -f docker-compose.researchflow.yml up -d --build --wait
+docker compose -f docker-compose.researchflow.yml exec app python scripts/demo_e2e.py --yes
+```
+
+- 镜像 `Dockerfile.researchflow` 独立于上游 `Dockerfile`（后者只装 `requirements.txt`、入口是 `main:app`）。基础镜像 `python:3.11-slim`，不含浏览器，COPY 用显式白名单——这是 `.env` 进不了镜像的硬保证。
+- compose 新增 `migrate`（一次性跑 Alembic，失败即挡住 app）与 `app` 两个服务，数据全部落命名卷，端口只发布到 `127.0.0.1`。
+- **`.env` 保持宿主形态，compose 覆盖容器专用值**（`RF_HOST`、`MYSQL_HOST`、`MYSQL_PORT`、`REDIS_URL`、`QDRANT_URL`、`DATABASE_URL`、`CUSTOM_TIKTOKEN_CACHE_DIR`、`SCRAPER`）。覆盖清单与原因见 `DEPLOYMENT.md`。
+- `RF_MOUNT_UPSTREAM` 控制是否挂载上游 app：上游在 import 期以 `check_dir=True` 挂 `frontend/static`，这让我们的启动耦合到它的静态资源，需要一个逃生口。
+- `/health/ready` 现在覆盖 MySQL、Redis 与 Qdrant（仅在 RAG 已接线时检查 Qdrant）。
+- 交付范围：**arq Worker、MySQL 备份恢复文档、README curl 示例转为可选**（第 29 节），其余 Phase 7 项目已完成。
+
 ## 22. 分阶段实施路线
 
 ### Phase 0：Fork、Baseline 与回归保护
@@ -1342,15 +1357,15 @@ $env:GPTR_BLOCK_NETWORK = "1"
 
 **完成标准：** Reflection 对指定困难样本带来可量化质量提升，失败时能安全终止。
 
-### Phase 7：部署、Worker 与文档
+### Phase 7：部署与文档
 
-- 评估并按需切换 `ArqTaskRunner`；
-- Docker Compose 完整部署；
-- 配置、Migration、MySQL 备份与恢复说明；
-- API/OpenAPI 示例；
-- 演示脚本与架构说明。
+- ~~评估并按需切换 `ArqTaskRunner`~~ → 2026-11-02 确认转为可选（第 29 节）；
+- Docker Compose 完整部署（`Dockerfile.researchflow` + `migrate`/`app` 服务）；
+- 配置与 Migration 说明（`DEPLOYMENT.md`）；~~MySQL 备份与恢复~~ → 转为可选；
+- ~~API/OpenAPI 示例~~ → 容器已暴露 `/docs`；README curl 示例转为可选；
+- 演示脚本 `scripts/demo_e2e.py` 与架构说明。
 
-**完成标准：** 新环境可按文档启动，核心场景有端到端演示。
+**完成标准：** 新环境可按文档启动，核心场景有端到端演示。实现细节见 21.3。
 
 ## 23. 测试策略
 
@@ -1535,5 +1550,14 @@ Reflection 和 Semantic Cache 作为 MVP 后的增强，在 Phase 6 实现。
 | 可观测性接入 | Prometheus 指标、OpenTelemetry trace（当前缓存指标仅进程内计数） | 2–3 天 |
 | arq Worker | 任务执行迁出 API 进程（ADR-003 已留好 `TaskRunner` 接口） | 1–2 天 |
 | 端到端成本/延迟基线 | 各工作流在真实模型下的成本与延迟测量（现有数据见 `UPSTREAM_BASELINE.md`） | 约 0.5 美元 |
+| 自建 CI | 新增工作流：装两份 requirements，断网跑 `tests/researchflow`（纯 fake，不花钱），仓库首页挂绿色 badge。见下方「已知问题」第 1 条 | 半天 |
+| MySQL 备份与恢复文档 | `mysqldump` / 卷快照的备份与还原步骤。原属 Phase 7 完成标准，2026-11-02 确认推迟 | 半天 |
+| README curl 与 OpenAPI 示例 | 各端点的请求/响应示例，面向「只看不跑」的读者。原属 Phase 7 完成标准，2026-11-02 确认推迟 | 半天 |
 
 做其中任何一项之前，仍按 CLAUDE.md 的工作流程先出计划并等待确认。
+
+### 29.1 已知问题（记录于 2026-11-02，暂不处理）
+
+1. **上游 CI 在本 Fork 上大概率失败。** `.github/workflows/tests.yml` 在 push 到 `main` 时触发，但它只装上游依赖，不装 `requirements-researchflow.txt`，因此 `tests/researchflow` 会收集失败。仓库已公开（首次推送 `f7c46c74`），Actions 页面可能挂红叉。处理方式二选一：加一个自建工作流（见上表），或在 GitHub 设置里关闭 Fork 的 Actions。**尚未确认实际状态**，需到 Actions 标签页查看。
+2. **上游 `docker-compose.yml` 与本项目的 compose 都发布 8000 端口**，两者不能同时启动。本项目 compose 的 project name 是 `researchflow`，与上游默认（目录名）不冲突，只有端口会撞。
+3. **容器内 PDF 导出不可用**：`md2pdf` 依赖的 `weasyprint` 需要 `libpango`/`libcairo` 等系统库，slim 镜像未装（约 40 MB）。不在演示路径上。

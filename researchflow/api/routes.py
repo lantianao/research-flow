@@ -221,5 +221,14 @@ async def ready(request: Request) -> JSONResponse:
         checks["redis"] = "ok"
     except RedisError:
         checks["redis"] = "unavailable"
+    # Only when retrieval is wired: with QDRANT_URL empty the app runs without
+    # an index and must not report a dependency it does not have (DESIGN §21.2).
+    retrieval = getattr(request.app.state, "retrieval", None)
+    if retrieval is not None:
+        try:
+            await retrieval.ping()
+            checks["qdrant"] = "ok"
+        except Exception:  # qdrant-client has no single exception base like SQLAlchemyError
+            checks["qdrant"] = "unavailable"
     ready_ = all(value == "ok" for value in checks.values())
     return JSONResponse({"status": "ok" if ready_ else "unavailable", "checks": checks}, status_code=200 if ready_ else 503)

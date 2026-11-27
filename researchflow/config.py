@@ -14,6 +14,10 @@ class Settings(BaseSettings):
     api_key: str = Field("", alias="RF_API_KEY")
     host: str = Field("127.0.0.1", alias="RF_HOST")
     port: int = Field(8000, alias="RF_PORT")
+    # Mounting upstream couples our startup to its assets: backend/server/app.py
+    # mounts frontend/static at import time, and its lifespan needs a writable
+    # working directory. False serves the ResearchFlow API alone.
+    mount_upstream: bool = Field(True, alias="RF_MOUNT_UPSTREAM")
     default_user_id: str = "usr_default"
 
     database_url: str = Field("", alias="DATABASE_URL")

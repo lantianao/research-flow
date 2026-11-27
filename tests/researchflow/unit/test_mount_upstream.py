@@ -15,3 +15,18 @@ async def test_upstream_routes_remain_available(harness_factory):
     assert upstream_reports.status_code == 200
     assert upstream_index.status_code == 200
     assert "/ws" in mounted_paths
+
+
+async def test_mounting_upstream_can_be_switched_off(harness_factory):
+    """RF_MOUNT_UPSTREAM=false serves the ResearchFlow API alone: upstream's
+    import-time StaticFiles mounts make its assets a boot dependency, so a
+    deployment needs an escape hatch."""
+    # mount_upstream=None defers the decision to the setting, as production does.
+    async with harness_factory(mount_upstream=None, RF_MOUNT_UPSTREAM="false") as h:
+        live = await h.client.get("/health/live")
+        ours = await h.client.get("/api/v1/skills", headers=AUTH)
+        upstream_index = await h.client.get("/")
+
+    assert live.status_code == 200
+    assert ours.status_code == 200
+    assert upstream_index.status_code == 404

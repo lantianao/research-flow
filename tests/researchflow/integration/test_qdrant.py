@@ -10,7 +10,8 @@ from collections.abc import AsyncIterator
 import pytest
 
 from researchflow.config import Settings
-from researchflow.retrieval.qdrant_index import IndexPoint, QdrantIndex, collection_name, scope_filter
+from researchflow.ids import new_id
+from researchflow.retrieval.qdrant_index import IndexPoint, QdrantIndex, collection_name, point_id, scope_filter
 from researchflow.retrieval.sparse import build_sparse
 from tests.researchflow.conftest import API_KEY
 
@@ -69,7 +70,7 @@ def _point(chunk_id: str, text: str, dense: list[float], version_id: str = "dver
 
 async def test_collection_is_created_with_both_vector_kinds(index: QdrantIndex):
     await index.ensure_collection(DIM)  # idempotent
-    await index.upsert([_point("00000000-0000-0000-0000-000000000001", "redis streams consumer groups", [1, 0, 0, 0, 0, 0, 0, 0])])
+    await index.upsert([_point(new_id("chk"), "redis streams consumer groups", [1, 0, 0, 0, 0, 0, 0, 0])])
 
     dense_hits = await index.search_dense(_dense([1, 0, 0, 0, 0, 0, 0, 0]), scope_filter("usr_default"), 5)
     sparse_hits = await index.search_sparse(build_sparse("consumer groups"), scope_filter("usr_default"), 5)
@@ -80,7 +81,7 @@ async def test_collection_is_created_with_both_vector_kinds(index: QdrantIndex):
 
 
 async def test_sparse_search_ranks_by_term_overlap_including_chinese(index: QdrantIndex):
-    ids = [f"00000000-0000-0000-0000-00000000000{n}" for n in (1, 2, 3)]
+    ids = [new_id("chk") for _ in range(3)]
     await index.upsert(
         [
             _point(ids[0], "Qdrant 支持稀疏向量与混合检索", [1, 0, 0, 0, 0, 0, 0, 0]),
@@ -91,14 +92,14 @@ async def test_sparse_search_ranks_by_term_overlap_including_chinese(index: Qdra
 
     hits = await index.search_sparse(build_sparse("稀疏向量 检索"), scope_filter("usr_default"), 5)
 
-    assert {str(hit.id) for hit in hits} == {ids[0], ids[2]}  # only the Chinese passages match
+    assert {hit.payload["chunk_id"] for hit in hits} == {ids[0], ids[2]}  # only the Chinese passages match
     assert all(hit.score > 0 for hit in hits)
 
 
 async def test_payload_filters_scope_by_user_and_version(index: QdrantIndex):
-    mine = "00000000-0000-0000-0000-00000000000a"
-    theirs = "00000000-0000-0000-0000-00000000000b"
-    stale = "00000000-0000-0000-0000-00000000000c"
+    mine = new_id("chk")
+    theirs = new_id("chk")
+    stale = new_id("chk")
     await index.upsert(
         [
             _point(mine, "shared text about fusion", [1, 0, 0, 0, 0, 0, 0, 0]),
@@ -110,12 +111,12 @@ async def test_payload_filters_scope_by_user_and_version(index: QdrantIndex):
     query = _dense([1, 0, 0, 0, 0, 0, 0, 0])
     scoped = await index.search_dense(query, scope_filter("usr_default", version_ids=["dver_1"]), 10)
 
-    assert {str(hit.id) for hit in scoped} == {mine}  # other users and stale versions are invisible
+    assert {hit.payload["chunk_id"] for hit in scoped} == {mine}  # other users and stale versions are invisible
 
 
 async def test_delete_version_and_document_remove_points(index: QdrantIndex):
-    keep = "00000000-0000-0000-0000-00000000000d"
-    drop = "00000000-0000-0000-0000-00000000000e"
+    keep = new_id("chk")
+    drop = new_id("chk")
     await index.upsert(
         [
             _point(keep, "keep this passage", [1, 0, 0, 0, 0, 0, 0, 0]),
@@ -125,7 +126,24 @@ async def test_delete_version_and_document_remove_points(index: QdrantIndex):
 
     await index.delete_version("dver_old")
     remaining = await index.search_dense(_dense([1, 1, 0, 0, 0, 0, 0, 0]), scope_filter("usr_default"), 10)
-    assert {str(hit.id) for hit in remaining} == {keep}
+    assert {hit.payload["chunk_id"] for hit in remaining} == {keep}
 
     await index.delete_document("usr_default", "doc_1")
     assert await index.search_dense(_dense([1, 1, 0, 0, 0, 0, 0, 0]), scope_filter("usr_default"), 10) == []
+
+
+async def test_real_chunk_ids_are_accepted(index: QdrantIndex):
+    """Qdrant only takes an unsigned integer or a UUID as a point id, and our chunk
+    ids are MySQL keys like "chk_<hex>". This failed in production for a whole
+    phase because the fixtures here hand-wrote UUIDs instead of real ids."""
+    chunk_id = new_id("chk")
+    assert chunk_id.startswith("chk_")
+
+    await index.upsert([_point(chunk_id, "qdrant point id contract", [1, 0, 0, 0, 0, 0, 0, 0])])
+    hits = await index.search_dense(_dense([1, 0, 0, 0, 0, 0, 0, 0]), scope_filter("usr_default"), 5)
+
+    assert [hit.payload["chunk_id"] for hit in hits] == [chunk_id]
+    assert str(hits[0].id) == point_id(chunk_id), "the point id is derived, not the chunk id"
+    # Deterministic: re-indexing the same chunk overwrites instead of duplicating.
+    await index.upsert([_point(chunk_id, "qdrant point id contract", [1, 0, 0, 0, 0, 0, 0, 0])])
+    assert len(await index.search_dense(_dense([1, 0, 0, 0, 0, 0, 0, 0]), scope_filter("usr_default"), 5)) == 1

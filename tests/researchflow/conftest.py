@@ -144,6 +144,11 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "RF_API_KEY": API_KEY,
         "DATABASE_URL": f"sqlite+aiosqlite:///{(tmp_path / 'rf.db').as_posix()}",
         "APP_ENV": "test",
+        # Empty, so create_app does not build a real AsyncQdrantClient: the
+        # default is non-empty, which made every plain harness construct a live
+        # client against 127.0.0.1:6333. Tests that want the RAG stack go
+        # through rag_harness_factory, which injects a fake index.
+        "QDRANT_URL": "",
         "SSE_HEARTBEAT_SECONDS": 0.2,
         "SSE_POLL_SECONDS": 0.02,
         "MAX_RUN_SECONDS": 5,
@@ -249,7 +254,8 @@ def harness_factory(tmp_path: Path) -> Callable[..., Any]:
     async def factory(
         adapter: FakeAdapter | None = None,
         redis: Any = None,
-        mount_upstream: bool = False,
+        # False by default (upstream's import is slow); None defers to RF_MOUNT_UPSTREAM.
+        mount_upstream: bool | None = False,
         before_start: Callable[[Settings], Any] | None = None,
         llm: FakeLLM | None = None,
         tools: FakeToolBox | None = None,

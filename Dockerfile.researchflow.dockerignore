@@ -1,0 +1,34 @@
+# Build-context trimming for Dockerfile.researchflow. BuildKit prefers
+# <dockerfile>.dockerignore over the root .dockerignore, so this replaces
+# upstream's two-line file for our build only without modifying it.
+#
+# This is defence in depth, not the primary guard: the legacy builder ignores
+# this file. What actually keeps .env out of the image is the explicit COPY
+# allow-list in Dockerfile.researchflow.
+.env
+.env.*
+.git
+.github
+.venv
+venv
+
+# Not needed in the image
+tests/
+docs/
+evals/
+terraform/
+mcp-server/
+skills/
+outputs/
+logs/
+my-docs/
+data/
+
+# Large or machine-local
+frontend/nextjs/node_modules
+frontend/nextjs/.next
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache

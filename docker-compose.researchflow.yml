@@ -1,8 +1,40 @@
-# ResearchFlow infrastructure (does not replace upstream docker-compose.yml).
-# Usage: docker compose -f docker-compose.researchflow.yml up -d mysql redis
+# ResearchFlow deployment (does not replace upstream docker-compose.yml).
+#
+#   Full stack:   docker compose -f docker-compose.researchflow.yml up -d --build --wait
+#   Infra only:   docker compose -f docker-compose.researchflow.yml up -d --wait mysql redis qdrant
+#
 # Credentials come from .env; data lives in named volumes on the Docker data disk (E:\docker, ADR-011).
+# Upstream's docker-compose.yml also publishes 8000 -- do not run both at once.
 
 name: researchflow
+
+# Shared by app and migrate so the two can never drift apart; a mismatched
+# MYSQL_HOST between them is the classic "migrations ran against the wrong
+# database" bug.
+#
+# .env is host-shaped and five of its values are wrong inside a container, so
+# every one of them is overridden here. The rule is: .env stays host-shaped,
+# compose overrides. Real environment variables beat .env in pydantic-settings,
+# and the image contains no .env anyway.
+x-researchflow: &researchflow
+  image: researchflow/app:dev
+  build:
+    context: .
+    dockerfile: Dockerfile.researchflow
+  env_file: [.env]
+  environment:
+    # Set in .env it would win over MYSQL_* in resolved_database_url().
+    DATABASE_URL: ""
+    MYSQL_HOST: mysql
+    # .env's MYSQL_PORT is the *host* publish port; inside the network it is 3306.
+    MYSQL_PORT: "3306"
+    REDIS_URL: redis://redis:6379/0
+    QDRANT_URL: http://qdrant:6333
+    # .env points at a Windows path (litellm reads this, we do not).
+    CUSTOM_TIKTOKEN_CACHE_DIR: /app/.cache/tiktoken
+    # Keep the pure-python scraper: the browser ones would try to pip install at
+    # runtime as a non-root user and fail.
+    SCRAPER: bs
 
 services:
   mysql:
@@ -52,7 +84,70 @@ services:
       timeout: 3s
       retries: 30
 
+  # One-shot: runs the Alembic chain and exits. A dedicated service rather than
+  # an app entrypoint, so a failed migration blocks the app instead of racing
+  # it, and `docker compose logs migrate` shows the upgrade chain directly.
+  # Note the LangGraph checkpoint tables are NOT Alembic-managed; the app
+  # creates them itself at startup via saver.setup().
+  migrate:
+    <<: *researchflow
+    restart: "no"
+    command: ["python", "-m", "alembic", "-c", "researchflow/persistence/alembic.ini", "upgrade", "head"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  app:
+    <<: *researchflow
+    environment:
+      DATABASE_URL: ""
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      CUSTOM_TIKTOKEN_CACHE_DIR: /app/.cache/tiktoken
+      SCRAPER: bs
+      # Loopback inside the network namespace would be unreachable from the
+      # published port.
+      RF_HOST: "0.0.0.0"
+      RF_PORT: "8000"
+      RF_MOUNT_UPSTREAM: "true"
+      DOC_PATH: /app/my-docs
+      REPORT_STORE_PATH: /app/data/reports.json
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    ports:
+      # Loopback only, like the datastores (ADR-012). There is no auth on the
+      # mounted upstream routes.
+      - "127.0.0.1:${RF_PORT:-8000}:8000"
+    volumes:
+      - app-outputs:/app/outputs
+      - app-data:/app/data
+      - tiktoken-cache:/app/.cache/tiktoken
+    restart: unless-stopped
+    # Lets the lifespan finish shutdown so in-flight runs reach a terminal state.
+    stop_grace_period: 30s
+    healthcheck:
+      # No curl in the slim image.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      # MCP discovery is a startup network call; on a firewalled machine it adds
+      # a DNS/TCP timeout before the app serves. Set MCP_ENABLED=false offline.
+      start_period: 90s
+
 volumes:
   mysql-data:
   redis-data:
   qdrant-data:
+  app-outputs:
+  app-data:
+  tiktoken-cache:

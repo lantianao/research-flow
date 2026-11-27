@@ -150,7 +150,9 @@ async def harness(database: str) -> AsyncIterator[Harness]:
 async def test_full_flow_on_mysql_and_redis(harness: Harness) -> None:
     h = harness
     ready = await h.client.get("/health/ready")
-    assert ready.json() == {"status": "ok", "checks": {"mysql": "ok", "redis": "ok"}}
+    # Qdrant is wired here (unlike the SQLite harnesses, which leave QDRANT_URL empty),
+    # so readiness covers all three backing services.
+    assert ready.json() == {"status": "ok", "checks": {"mysql": "ok", "redis": "ok", "qdrant": "ok"}}
 
     key = uuid.uuid4().hex
     created = await h.create("integration flow", **{"Idempotency-Key": key})

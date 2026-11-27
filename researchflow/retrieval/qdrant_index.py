@@ -1,6 +1,7 @@
 """Qdrant access: one collection per embedding model/dimension, dense + sparse named vectors."""
 import logging
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +14,17 @@ logger = logging.getLogger(__name__)
 
 DENSE = "dense"
 SPARSE = "sparse"
+
+
+# Qdrant only accepts an unsigned integer or a UUID as a point id, but our chunk
+# ids are MySQL primary keys of the form "chk_<hex>". uuid5 maps one to the other
+# deterministically, so re-indexing a chunk overwrites its point instead of
+# duplicating it, and the real chunk id travels in the payload.
+_POINT_NAMESPACE = uuid.UUID("6f1b9c2e-0d5a-4f3b-9c7a-2f8e1d4a6b30")
+
+
+def point_id(chunk_id: str) -> str:
+    return str(uuid.uuid5(_POINT_NAMESPACE, chunk_id))
 
 
 @dataclass(frozen=True)
@@ -39,6 +51,10 @@ class QdrantIndex:
     def name(self) -> str:
         return self._name
 
+    async def ping(self) -> None:
+        """Readiness probe; raises when Qdrant is unreachable."""
+        await self._client.get_collections()
+
     async def ensure_collection(self, dim: int) -> None:
         if await self._client.collection_exists(self._name):
             return
@@ -61,9 +77,11 @@ class QdrantIndex:
             collection_name=self._name,
             points=[
                 models.PointStruct(
-                    id=point.chunk_id,
+                    id=point_id(point.chunk_id),
                     vector={DENSE: point.dense, SPARSE: models.SparseVector(indices=point.sparse.indices, values=point.sparse.values)},
-                    payload={**point.payload, "text": point.text},
+                    # chunk_id travels in the payload: the point id is a derived
+                    # UUID, but callers need the MySQL id back (Evidence.evidence_id).
+                    payload={**point.payload, "chunk_id": point.chunk_id, "text": point.text},
                 )
                 for point in points
             ],
